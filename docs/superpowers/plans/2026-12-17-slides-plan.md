@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Всё только локально в проекте: скилл `.opencode/skills/slides/`, агент `.opencode/agents/guide.md`, колоды `<project>/slides/<topic>.html`; глобально (`~/.config/opencode/`) ничего не создаётся.
+- Всё только локально в проекте: скилл `.opencode/skills/slides/`, агент `.opencode/agents/guide.md`, колоды `<project>/.slides/<topic>.html`; глобально (`~/.config/opencode/`) ничего не создаётся.
 - Node.js ≥ 18, никаких npm-зависимостей; сервер слушает только `127.0.0.1`; `Cache-Control: no-store` на всех ответах.
 - Порт: без `--port` — сохранённый из `.server/port` (валидный) иначе `4517`, затем следующие свободные (всего до +50 попыток, диапазон `[base, base+50]` в пределах 1..65535); явный `--port N>0` занят → ошибка без фолбэка; `--port 0` → порт ОС; успешный порт пишется в `.server/port` (mode `600`).
 - `info.json` (mode `600`, атомарно через temp+rename в `.server/`): `{"url":"http://127.0.0.1:<port>/","slides_dir":"<abs>","port":<port>,"pid":<pid>}`; stdout `server.cjs` — одна строка `{"type":"server-started",...}`; `slidesDir` и `.server/` создаются рекурсивно.
@@ -23,7 +23,7 @@
 - Шаблон: полный HTML, inline CSS/JS, без внешних ресурсов; `.stage` 16:9 (`container-type: size`, `max(px, cqw)`, без `transform: scale`), секции — прямые дети `.stage`, показ через `.active`; счётчик `N / M`; хеш `#N` через `history.replaceState(null, '', location.pathname + location.search + '#' + n)`; клавиши `ArrowRight`/`PageDown`/`' '`/`ArrowLeft`/`PageUp`/`Home`/`End`; цвета — тёмный текст, светло-серый фон, серый второстепенный, один акцент `#2563eb`.
 - Плейсхолдеры шаблона: `<!-- CONTENT -->` и `const DECK = "__DECK__";`; фрагмент колоды без `<section>` заменяется на `<section><h1>Пустая колода</h1></section>`.
 - `guide`: `.opencode/agents/guide.md`, `mode: primary`, без переопределения модели и без явных permissions (права по умолчанию); правила содержимого не дублируются в промпте — ссылка на reference `SKILL.md`.
-- `.gitignore`: `/.maestro/` и `/slides/` (уже закоммичено); `.opencode/skills/slides/**` и `.opencode/agents/guide.md` не игнорируются.
+- `.gitignore`: `/.maestro/` и `/.slides/` (уже закоммичено); `.opencode/skills/slides/**` и `.opencode/agents/guide.md` не игнорируются.
 - Секретов, внешних URL и сетевых вызовов кроме `127.0.0.1` нет.
 
 ## Review Focus
@@ -46,7 +46,7 @@
 **Interfaces:**
 - Consumes: ничего (первый модуль фичи).
 - Produces:
-  - CLI `node .opencode/skills/slides/scripts/server.cjs [--dir <slidesDir>] [--port <n>]`; `--dir` по умолчанию `<cwd>/slides`, путь резолвится в абсолютный; `n` — целое `0..65535`.
+  - CLI `node .opencode/skills/slides/scripts/server.cjs [--dir <slidesDir>] [--port <n>]`; `--dir` по умолчанию `<cwd>/.slides`, путь резолвится в абсолютный; `n` — целое `0..65535`.
   - Модуль экспортирует `createDeckWatcher({ slidesDir, onReload, onActivity, pollMs = 1000, debounceMs = 150, disableWatch = false }) -> { close() }`; при `disableWatch: true` `fs.watch` не создаётся (тестовый хук для polling).
   - HTTP-контракт из Global Constraints; SSE `GET /events?deck=<topic>`: заголовки `Content-Type: text/event-stream; charset=utf-8`, `Connection: keep-alive`, `Cache-Control: no-store`, первая запись `: connected\n\n`, heartbeat `: ping\n\n` каждые 15 с, при изменении темы — `event: reload\ndata: reload\n\n` только подписчикам этой темы.
   - Наблюдатель: начальный снимок `(mtimeMs,size)` по валидным `*.html` без эмита; `fs.watch` + polling; debounce 150 мс на файл; дедупликация по паре `mtimeMs+size`; ошибка `fs.watch` пишется в stderr и не роняет сервер; `onReload(topic)` и `onActivity()` вызываются при реальном изменении.
@@ -65,7 +65,7 @@
    - `SIGTERM` → выход с кодом `0`, `info.json` отсутствует, `.server/port` остался; `/health` больше не отвечает;
    - повторный запуск того же `--dir` без `--port` использует тот же сохранённый порт.
 2. `creates missing dirs, default dir and Host guard`:
-   - `--dir <tmp>/nested/decks --port 0` создаёт отсутствующие каталоги; запуск из `cwd=<tmp>` без `--dir` даёт `slides_dir === path.resolve(tmp, 'slides')`;
+   - `--dir <tmp>/nested/decks --port 0` создаёт отсутствующие каталоги; запуск из `cwd=<tmp>` без `--dir` даёт `slides_dir === path.resolve(tmp, '.slides')`;
    - `Host: evil.test`, `Host: localhost.evil.test` и отсутствующий `Host` → `403`, `content-type: text/plain; charset=utf-8`, тело `Forbidden\n`; то же для `GET /events?deck=a`;
    - `Host: localhost:<port>`, `Host: 127.0.0.1:<port>`, `Host: localhost` → `/health` `200`.
 3. `routes, sorting, template wrapper and error bodies`:
@@ -150,7 +150,7 @@ description: Показывать наглядные слайды в брауз�
 
 Тело (на русском) обязано содержать:
 - Когда использовать / когда не использовать (в т.ч. «slides — единственный визуальный канал; визуальный компаньон `brainstorming` не используется»).
-- Порядок из корня проекта: `bash .opencode/skills/slides/scripts/start.sh`; повторный запуск безопасен; писать/обновлять `slides/<topic>.html` (только `<section>`, имя `<topic>` рекомендуется `[a-z0-9-]+`; сервер принимает `^[A-Za-z0-9_-]+$`); ответ — 1–3 предложения, ссылка `http://127.0.0.1:<port>/d/<topic>#<N>` и что показано.
+- Порядок из корня проекта: `bash .opencode/skills/slides/scripts/start.sh`; повторный запуск безопасен; писать/обновлять `.slides/<topic>.html` (только `<section>`, имя `<topic>` рекомендуется `[a-z0-9-]+`; сервер принимает `^[A-Za-z0-9_-]+$`); ответ — 1–3 предложения, ссылка `http://127.0.0.1:<port>/d/<topic>#<N>` и что показано.
 - Новая тема — новая колода; продолжение темы — обновлять тот же файл.
 - Reference-раздел: пример колоды и разметка всех пяти блоков (`h1`/`h2` + `.lead`; `.stats > .stat > .stat-num + .stat-label`; `.bars > .bar-row > .bar-label + .bar-track > .bar-fill[style="width: N%"] + .bar-value`; `.pros-cons > .pros/.cons > h4 + ul`; `.steps > .step > .step-num + .step-text`) и правила содержимого: один слайд — одна мысль, ≤ 5 строк, цифры крупно, без картинок/иконок/внешних библиотек.
 - Закрытая вкладка: `bash .opencode/skills/slides/scripts/start.sh --open`; остановка: `bash .opencode/skills/slides/scripts/stop.sh` (опционально).
@@ -168,7 +168,7 @@ mode: primary
 
 Тело — системный промпт на русском; `model` и permissions не задавать (права OpenCode по умолчанию, см. Spec Follow-ups N1). Обязательные элементы:
 - роль: «Ты — guide, собеседник-гид. Ведёшь обсуждение наглядно: объяснения, сравнения вариантов, расчёты, планы и выбор сопровождаешь небольшими слайдами в браузере».
-- загрузить скилл `slides` инструментом `skill` и следовать его `SKILL.md`; запустить `bash .opencode/skills/slides/scripts/start.sh` из корня проекта; написать или обновить `slides/<topic>.html` (только `<section>`); в ответе — короткий текст (1–3 предложения), ссылка `http://127.0.0.1:<port>/d/<topic>#<N>` и что показано.
+- загрузить скилл `slides` инструментом `skill` и следовать его `SKILL.md`; запустить `bash .opencode/skills/slides/scripts/start.sh` из корня проекта; написать или обновить `.slides/<topic>.html` (только `<section>`); в ответе — короткий текст (1–3 предложения), ссылка `http://127.0.0.1:<port>/d/<topic>#<N>` и что показано.
 - короткие ответы (да/нет, уточнение, мелкая правка) и чисто текстовые вопросы — без слайдов.
 - правила содержимого, разметку и язык брать из reference-раздела скилла `slides`; не дублировать их в промпте.
 - `slides` — единственный визуальный канал; визуальный компаньон `brainstorming` не используется; `stop.sh` — опционально.
@@ -211,7 +211,7 @@ git commit -m "docs(slides): add slides skill and guide agent"
 **Interfaces:**
 - Consumes: CLI/состояние/`health` из Task 1; статические артефакты Task 2 для проверок в `cli.test.cjs`.
 - Produces:
-  - `bash .opencode/skills/slides/scripts/start.sh [--dir <slidesDir>] [--no-open] [--open] [--port <n>]`; `--dir` относительно `cwd` резолвится в абсолютный, по умолчанию `<cwd>/slides`; stdout — одна строка `{"url":"http://127.0.0.1:<port>/","slides_dir":"<abs>","port":<port>,"pid":<pid>}`; ошибки — stderr JSON `{"error":"<reason>"}` и код `1`.
+  - `bash .opencode/skills/slides/scripts/start.sh [--dir <slidesDir>] [--no-open] [--open] [--port <n>]`; `--dir` относительно `cwd` резолвится в абсолютный, по умолчанию `<cwd>/.slides`; stdout — одна строка `{"url":"http://127.0.0.1:<port>/","slides_dir":"<abs>","port":<port>,"pid":<pid>}`; ошибки — stderr JSON `{"error":"<reason>"}` и код `1`.
   - Точные reason: `--open and --no-open are mutually exclusive`; `lock busy: <slidesDir>`; `unknown argument: <arg>`; `--dir requires a value`; `--port requires a value`; `--port must be 0..65535`; `server failed to start`.
   - `bash .opencode/skills/slides/scripts/stop.sh [--dir <slidesDir>]`; stdout `{"stopped":true,"port":<port>}` для своего сервера или `{"stopped":false}`; ошибки аргументов — stderr JSON и код `1`.
 
@@ -223,15 +223,15 @@ git commit -m "docs(slides): add slides skill and guide agent"
 
 1. `static: skill, agent and gitignore contract`:
    - `SKILL.md`: `^name: slides$`, `^description: .*слайд`, команды `start.sh`, `start.sh --open`, `stop.sh`, `http://127.0.0.1:<port>/d/<topic>#<N>`, `[a-z0-9-]+`, маркеры `.stats`, `.bars`, `.pros-cons`, `.steps`, `.lead`, фразы про один слайд/одну мысль, ≤5 строк, язык обсуждения и `brainstorming` как неиспользуемый;
-   - `guide.md`: `^mode: primary$`, `^description: .*слайд`, в теле `slides`, `skill`, `start.sh`, `slides/<topic>.html`, `http://127.0.0.1:<port>/d/<topic>#<N>`, «коротк», «без слайдов», `brainstorming`;
-   - `git check-ignore -q .opencode/skills/slides/SKILL.md`, `.../scripts/server.cjs`, `.opencode/agents/guide.md` → код `1` (не игнорируются); для `slides/x.html` → код `0`.
+   - `guide.md`: `^mode: primary$`, `^description: .*слайд`, в теле `slides`, `skill`, `start.sh`, `.slides/<topic>.html`, `http://127.0.0.1:<port>/d/<topic>#<N>`, «коротк», «без слайдов», `brainstorming`;
+   - `git check-ignore -q .opencode/skills/slides/SKILL.md`, `.../scripts/server.cjs`, `.opencode/agents/guide.md` → код `1` (не игнорируются); для `.slides/x.html` → код `0`.
 2. `start prints JSON, opens once; repeat does not reopen; stop stops; saved port reused`:
    - из корня с `--dir <tmp> --port 0`: код `0`, stdout — одна строка JSON с `url`, `slides_dir === path.resolve(tmp)`, `port`, `pid`; GET `/health` → `200`, `slides_dir` совпадает; `open.log` содержит ровно одну строку `http://127.0.0.1:<port>/`;
    - повторный запуск тех же аргументов: тот же `pid`/`port`, `open.log` не вырос; с `--no-open` — тот же `pid`, `open.log` не вырос;
    - `stop.sh --dir <tmp>`: stdout `{"stopped":true,"port":<port>}`, код `0`, `/health` недоступен, `info.json` удалён, `.server/port` содержит `<port>`;
    - снова `start.sh --dir <tmp>` (без `--port`, default open): `port` равен сохранённому, `open.log` вырос на одну строку; остановить; снова `start.sh --dir <tmp> --no-open`: `open.log` не вырос, порт тот же; остановить.
-3. `start uses <cwd>/slides by default`:
-   - запуск из `cwd=<tmp>` без `--dir` и с `--no-open --port 0` → `slides_dir === path.resolve(tmp, 'slides')`; `slides/` и `.server/` созданы; остановить.
+3. `start uses <cwd>/.slides by default`:
+   - запуск из `cwd=<tmp>` без `--dir` и с `--no-open --port 0` → `slides_dir === path.resolve(tmp, '.slides')`; `.slides/` и `.server/` созданы; остановить.
 4. `parallel start launches one server and opens once`:
    - три параллельных `start.sh --dir <tmp> --port 0` (без `--no-open`): все код `0`, JSON одинаковые `pid` и `port`; `open.log` содержит одну строку; `/health` доступен; остановить.
 5. `stale info.json and dead lock do not block start`:
@@ -297,13 +297,13 @@ git commit -m "feat(slides): add start and stop scripts with tests"
 
 | Требование spec | Задача |
 |---|---|
-| §1, §2: локальный скилл + сервер + агент `guide`, колоды в `slides/`, live-reload, простота, сохранение колод | Tasks 1–3 |
+| §1, §2: локальный скилл + сервер + агент `guide`, колоды в `.slides/`, live-reload, простота, сохранение колод | Tasks 1–3 |
 | §3: не-цели (глобально, экспорт, картинки, интерактив, авторизация) | не реализуются; Global Constraints |
 | §4: окружение (macOS, Node ≥18, без зависимостей), локальные пути, язык обсуждения | Tasks 1–3; Global Constraints |
 | §5: выбранный подход (локальный сервер + скилл) | Tasks 1–3 |
 | §6.1: файлы скилла `SKILL.md`, `server.cjs`, `start.sh`, `stop.sh`, `template.html`, `server.test.cjs`, `cli.test.cjs`; `.gitignore` | Task 1 (server/template/test), Task 2 (SKILL), Task 3 (start/stop/cli.test) |
 | §6.1: агент `.opencode/agents/guide.md` | Task 2 |
-| §6.1: `.opencode/skills/slides/**` и агент не игнорируются git; `/slides/` игнорируется | Task 3 tests (test 1) |
+| §6.1: `.opencode/skills/slides/**` и агент не игнорируются git; `/.slides/` игнорируется | Task 3 tests (test 1) |
 | §6.2: CLI `--dir`/`--port`, создание `slidesDir`/`.server`, `127.0.0.1` | Task 1 |
 | §6.2: порт по умолчанию 4517/saved, +50 попыток, явный занятый `--port` без фолбэка, `--port 0`, запись `.server/port` mode 600 | Task 1 (тесты 1, 6, 7) |
 | §6.2: атомарный `info.json` mode 600, stdout `server-started`, сообщение исчерпания портов | Task 1 (тест 1, 7) |
