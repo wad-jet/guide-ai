@@ -553,11 +553,11 @@ AI-генерируемые задачи, карточки предложени�
 <!-- maestro:sanitize
 status: CLEAN
 date: 2026-12-18
-hash: 12a552ef3741408ab40ba6ab24f5a2785f0f8b7fee0e3c40cfab7840bcdaa9c2
+hash: a91c281fd62b8b5529534de51403614ea81ea069f1faa105f117471175826a31
 -->
 <!-- maestro:review
 reviewer: opus
 date: 2026-12-18
 verdict: approve
-hash: 12a552ef3741408ab40ba6ab24f5a2785f0f8b7fee0e3c40cfab7840bcdaa9c2
+hash: a91c281fd62b8b5529534de51403614ea81ea069f1faa105f117471175826a31
 -->
