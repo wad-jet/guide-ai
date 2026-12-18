@@ -22,13 +22,14 @@
 ```json
 {
   "deck": "segments",
-  "session": { "bound": true, "suffix": "1aGm" },
+  "session": { "bound": true, "suffix": "1aGm", "busy": false },
   "running": { "task_id": "q_...", "deck": "segments", "stopping": false },
   "messages": [],
   "tasks": []
 }
 ```
 
+- `session.busy` — признак занятости привязанной сессии для блокировки ввода в чате. `false` без привязки; `true` без вызова CLI, если в этой колоде активен собственный вопрос; иначе берётся из кэша фоновой проверки `/api/session/active`. `GET state` не ждёт CLI: при пустом или устаревшем кэше запускается не более одной фоновой проверки; ошибка или таймаут сохраняют последнее известное значение (или `false`, если кэша нет).
 - `running` — глобальный активный или останавливающийся вопрос; `null`, если вопросов нет.
 - `messages[]`: `id`, `role` (`user|assistant|system`), `text`, `scope`, `slide`, `task_id`, `undo_id` (опционально), `created_at`.
 - `tasks[]`: `id`, `title`, `status` (`running|done|error|cancelled`), `scope`, `slide`, `created_at`, `started_at`, `finished_at`, `error_code`.
@@ -69,7 +70,7 @@
 | `PARSE_ERROR` | Не удалось разобрать поток событий OpenCode |
 | `EMPTY_RESPONSE` | В ответе нет финального текста ассистента |
 | `CLI_ERROR` | Ошибка запуска/preflight CLI, ненулевой код выхода или превышен лимит буфера |
-| `CANCELLED` | Вопрос отменён вручную или при остановке сервера |
+| `CANCELLED` | Запрос отменён вручную или при остановке сервера |
 
 ## Переменные окружения
 
@@ -78,6 +79,8 @@
 | `SLIDES_QA_TIMEOUT_MS` | `120000` | Таймаут вопроса |
 | `SLIDES_QA_HOLD_TIMEOUT_MS` | `30000` | Максимальное ожидание остановки агента |
 | `SLIDES_QA_POLL_INTERVAL_MS` | `250` | Интервал проверки активности сессии |
+| `SLIDES_QA_BUSY_TTL_MS` | `1000` | TTL кэша `session.busy` для `GET state` |
+| `SLIDES_QA_BUSY_TIMEOUT_MS` | `2000` | Таймаут одной фоновой проверки активности сессии |
 | `SLIDES_QA_OPENCODE_BIN` | `opencode` | Путь к исполняемому CLI (тестовый seam) |
 
 ## Связанные разделы

@@ -228,6 +228,7 @@ git commit -m "feat(slides): replace QA tabs with unified chat and busy lock"
 ### Task 4: Docs and final verification
 
 **Files:**
+- Modify: `.opencode/skills/slides/scripts/qa.cjs` (user-facing message/request wording per spec §3.3)
 - Modify: `manual_docs/how-to/use-slides-qa.md`
 - Modify: `manual_docs/reference/slides-qa-api.md`
 - Modify: `.opencode/skills/slides/SKILL.md`
@@ -238,7 +239,9 @@ git commit -m "feat(slides): replace QA tabs with unified chat and busy lock"
 - Docs must match UI: single chat, inline status/cancel, session busy lock, `session.busy`, env vars.
 - Preserve existing static contract words (`вопрос`, `останов`, `stopping`, `bind.sh`, `"$OPENCODE_SESSION_ID"`).
 
-- [ ] **Step 1: Update docs**
+- [ ] **Step 1: Update docs and server wording**
+
+In `.opencode/skills/slides/scripts/qa.cjs`, replace user-facing «Вопрос…» texts with «Сообщение…» / «Запрос…» per spec §3.3: `SAFE_ERROR_TEXT.CANCELLED` → «Запрос отменён»; `BAD_REQUEST` text → «Некорректный текст сообщения»; context → «Некорректный контекст сообщения»; BUSY own → «Сообщение уже выполняется»; other deck → «Запрос выполняется в колоде <deck>»; undo BUSY → «Запрос выполняется — отмена правки недоступна». Keep error codes and API routes unchanged.
 
 Edit `manual_docs/how-to/use-slides-qa.md`: button «Чат», header «Чат с агентом», no tabs/tasks; status/progress and «Отменить» in chat; description that input is blocked while request runs or bound session is busy; history text.
 Edit `manual_docs/reference/slides-qa-api.md`: add `session.busy` to state example/explanation; add `SLIDES_QA_BUSY_TTL_MS` (1000) and `SLIDES_QA_BUSY_TIMEOUT_MS` (2000); keep HTTP/task code tables.
@@ -252,7 +255,7 @@ Expected: all existing + new tests pass (>= 64).
 - [ ] **Step 3: Commit**
 
 ```bash
-git add manual_docs/how-to/use-slides-qa.md manual_docs/reference/slides-qa-api.md .opencode/skills/slides/SKILL.md .opencode/agents/guide.md
+git add .opencode/skills/slides/scripts/qa.cjs manual_docs/how-to/use-slides-qa.md manual_docs/reference/slides-qa-api.md .opencode/skills/slides/SKILL.md .opencode/agents/guide.md docs/superpowers/plans/2026-12-19-slides-qa-chat-plan.md
 git commit -m "docs: update slides-qa docs for chat panel and busy lock"
 ```
 
