@@ -161,7 +161,8 @@ AI-генерируемые задачи, карточки предложени�
   - `state.running` получает `stopping: true`; composer и новые вопросы
     заблокированы до конца остановки;
   - watcher-гард и снимок удерживаются, пока сессия не исчезнет из
-    `GET /api/session/active` (polling ~100 мс, верхняя граница
+    `GET /api/session/active` (polling 250 мс по умолчанию,
+    `SLIDES_QA_POLL_INTERVAL_MS`, верхняя граница
     `SLIDES_QA_HOLD_TIMEOUT_MS`, default 30000);
   - если сессия ушла из `active` в пределах таймаута — задача становится
     `cancelled` (или `error` `TIMEOUT`), файл возвращается к снимку, если
