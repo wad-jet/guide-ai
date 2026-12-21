@@ -72,6 +72,11 @@ Guide — локальный инструмент для наглядных об
     запускает `opencode run --session <id>` → агент правит колоду/отвечает;
     статус — `GET /api/decks/<topic>/state`, отмена — `/cancel`, откат —
     `/undo-slide`.
+  - Субагенты Guide: Guide пишет черновик колоды → `slide-charts`/
+    `slide-images` возвращают фрагменты inline `<svg>` (при необходимости) →
+    `slide-designer` правит файл колоды сам (после любого изменения слайдов) →
+    `validate-deck.cjs` проверяет колоду в терминальном потоке → `bind.sh` и
+    ответ; панель «Чат» дополнительно валидирует колоду на сервере.
   - Главная `/`: асинхронный lookup OpenCode CLI (`session list --format json`,
     `api get /api/project`), группировка «проект → тема → колода»,
     безопасная деградация в группу «Без проекта».
@@ -83,13 +88,27 @@ Guide — локальный инструмент для наглядных об
 - `.opencode/skills/slides/scripts/server.cjs` — HTTP-сервер: `/`,
   `/d/<topic>`, `/events`, `/health`, `/api/decks/...`, SSE и watcher колод.
 - `.opencode/skills/slides/scripts/qa.cjs` — сервис вопросов по слайдам:
-  запуск и остановка `opencode run`, busy-lock, undo, guard-снимок колоды.
+  запуск и остановка `opencode run`, busy-lock, undo, guard-снимок колоды;
+  `validateDeckHtml` допускает безопасное подмножество inline SVG.
+- `.opencode/skills/slides/scripts/validate-deck.cjs` — CLI-проверка файла
+  колоды по правилам `validateDeckHtml` (JSON `{ok}` / `{ok:false,reason}`).
+- `.opencode/skills/slides/scripts/guide-models.cjs` — CLI выбора моделей
+  субагентов (`list`/`current`/`set`/`unset`) в локальном
+  `.opencode/opencode.json`.
 - `.opencode/skills/slides/scripts/template.html` — шаблон страницы колоды и
-  панели «Чат».
+  панели «Чат» (CSS для inline `<svg>`).
 - `.opencode/skills/slides/scripts/bind.sh`, `start.sh`, `stop.sh` —
   привязка темы к сессии, запуск/остановка сервера.
-- `.opencode/agents/guide.md`, `.opencode/commands/guide-new-topic.md` —
-  правила Guide (темы, слайды, синхронизация, панель «Чат»).
+- `.opencode/agents/guide.md`, `.opencode/commands/guide-new-topic.md`,
+  `.opencode/commands/guide-models.md` — правила Guide (темы, слайды,
+  синхронизация, панель «Чат», делегирование субагентам) и команда выбора
+  моделей.
+- `.opencode/agents/slide-designer.md`, `slide-charts.md`, `slide-images.md` —
+  субагенты Guide: финальное оформление (правит `.slides/**`), графики и
+  схемы, векторные иллюстрации (возвращают фрагмент `<svg>…</svg>`).
+- `.opencode/opencode.example.json` — пример локальной конфигурации с
+  `agents.<id>.model` для трёх субагентов; сам `.opencode/opencode.json` вне
+  git (в `.gitignore`).
 - `manual_docs/` — пользовательская документация (how-to, reference);
   `topics/<topic>/` — материалы тем; `.slides/` — колоды (вне git);
   `regression/` — реестр рисков регрессии; `docs/superpowers/` — спеки и
@@ -143,7 +162,8 @@ Guide — локальный инструмент для наглядных об
 ## 10. Тестирование
 
 - Unit/интеграция: `node --test` в `.opencode/skills/slides` (`server.test.cjs`,
-  `qa.test.cjs`, `cli.test.cjs`), fake-opencode CLI, временные каталоги,
+  `qa.test.cjs`, `cli.test.cjs`, `guide-models.test.cjs`,
+  `validate-deck.test.cjs`), fake-opencode CLI, временные каталоги,
   `--port 0`, управляемые задержки через control-файлы.
 - E2E: ручная проверка в браузере на локальном сервере с реальными сессиями
   OpenCode — `[Manual]`.
@@ -165,6 +185,13 @@ Guide — локальный инструмент для наглядных об
 - Чувствительные данные: экранирование HTML (заголовки сессий, имена
   проектов, тексты), запрет логирования сырого вывода CLI, валидация
   `topic` (`^[A-Za-z0-9_-]+$`).
+- Inline SVG: whitelist тегов/атрибутов/значений в `validateDeckHtml`; запрещены
+  `<script>`, `<style>`, `<foreignObject>`, `<image>`, `<a>`, `<use>`, `href`,
+  `xmlns`, `class`, `style`, события `on*`, `javascript:`/`data:`/внешние URL,
+  произвольные `url(...)` (только `url(#id)`), дублирующиеся `id`.
+- Локальный `.opencode/opencode.json` не отслеживается git (`.gitignore`);
+  `/guide-models` пишет модели только в локальную копию; скрипты моделей
+  валидируют вход, пишут атомарно и не логируют содержимое конфига.
 
 ## 13. Мониторинг и observability
 
