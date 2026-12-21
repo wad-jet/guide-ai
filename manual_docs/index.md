@@ -5,3 +5,4 @@
 - [Справочник HTTP API slides-qa](reference/slides-qa-api.md) — маршруты, состояние, коды ошибок и переменные окружения.
 - [Как начать новую тему в Guide](how-to/start-new-topic.md) — команда /guide-new-topic и стартовые фразы.
 - [Как устроены тема и проект в Guide](how-to/topic-workspace.md) — проект, темы, колоды, рабочие папки и группировка главной страницы.
+- [Субагенты Guide и выбор моделей](how-to/guide-subagents.md) — роли дизайнера, графиков и иллюстраций, inline SVG, команда `/guide-models` и хранение локальных моделей.
