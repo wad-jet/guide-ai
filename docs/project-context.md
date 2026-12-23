@@ -13,16 +13,16 @@ Guide — локальный инструмент для наглядных об
 Проект объединяет:
 
 - правила и агента Guide (`.opencode/agents/guide.md`,
-  `.opencode/commands/guide-new-topic.md`), скилл `slides`
+  `.opencode/commands/guide-models.md`), скилл `slides`
   (`.opencode/skills/slides/`);
 - локальный HTTP-сервер слайдов (`.opencode/skills/slides/scripts/server.cjs`,
-  `qa.cjs`, `bind.sh`, `start.sh`, `stop.sh`);
+  `sessions.cjs`, `qa.cjs`, `migrate-decks.cjs`, `start.sh`, `stop.sh`);
 - шаблон страницы колоды с панелью «Чат» (`template.html`);
-- пользовательскую документацию (`manual_docs/`) и материалы тем
-  (`topics/<topic>/`).
+- пользовательскую документацию (`manual_docs/`); обсуждения живут в
+  сессиях OpenCode, колоды — в `.slides/` соответствующих проектов.
 
 - **Пользователи:** владелец проекта на своей машине; локальный запуск на
-  `127.0.0.1`, один проект — один сервер.
+  `127.0.0.1`, один локальный сервер.
 - **Тип проекта:** локальный Node.js-сервер + bash-скрипты + правила/скиллы
   OpenCode. Не библиотека и не публичный сервис.
 
@@ -30,18 +30,21 @@ Guide — локальный инструмент для наглядных об
 
 - Наглядное обсуждение: ответ длиннее абзаца сопровождается слайдами
   (сравнения, цифры, шаги, за/против).
-- Темы изолированы: одна тема = одна сессия OpenCode = одна колода
-  `.slides/<topic>.html` и папка `topics/<topic>/`; связь «тема → сессия»
-  хранится в `.slides/.server/sessions.json` (пишет `bind.sh`).
-- Главная страница показывает колоды группами «проект OpenCode → тема →
-  колода».
+- Единица работы — сессия OpenCode: одна сессия = одна колода
+  `.slides/<session_id>.html`; ключ связи — `session_id` в имени файла,
+  реестра привязок нет. Топик Guide = проект OpenCode: проекты и сессии
+  создаются только в OpenCode, Guide их не создаёт.
+- Главная страница показывает дерево «проект OpenCode → корневые сессии»;
+  у сессии с валидной колодой — ссылка `/d/<session_id>`, без колоды —
+  кнопка генерации слайдов.
 - Простота: без npm-зависимостей и внешних сервисов — только встроенные
   модули Node.js, HTML/CSS/JS и Bash 3.2.
 - Критерии успеха: тесты `node --test` зелёные; сервер, панель «Чат» и
   Guide работают локально; `manual_docs/` соответствует фактическому
   поведению.
 - **Вне scope:** мультипользовательский/сетевой доступ, облачное
-  развёртывание, обслуживание нескольких `.slides` одним сервером.
+  развёртывание, импорт истории/контекста между сессиями, несколько колод
+  у одной сессии.
 
 ## 3. Стек технологий
 
@@ -50,11 +53,15 @@ Guide — локальный инструмент для наглядных об
   Bash 3.2 (macOS); HTML/CSS/vanilla JS в `template.html` и серверном рендере
   главной страницы.
 - **Внешние инструменты:** OpenCode CLI/API (`opencode run`,
-  `opencode api ...`, `opencode session list --format json`) — сессии,
-  заголовки, проекты.
-- **Хранилище:** файлы — `.slides/*.html` (вне git),
-  `.slides/.server/sessions.json` (mode 600).
-- **Миграции:** нет.
+  `opencode api get /api/project`,
+  `opencode api get /api/session?parentID=null&limit=200`) — проекты,
+  сессии, заголовки.
+- **Хранилище:** файлы — колоды `.slides/<session_id>.html` в корне
+  проекта сессии (вне git); состояние сервера — `.slides/.server/`
+  (`info.json`, `port`; mode 600).
+- **Миграции:** разовая `migrate-decks.cjs` — переименование старых колод
+  `<topic>.html` → `<session_id>.html` по прежнему
+  `.slides/.server/sessions.json`.
 - **Инструменты:** тест-раннер `node --test`; проверка синтаксиса —
   `node --check` для `.cjs` и `bash -n` для `.sh`; менеджера пакетов нет.
 - **Версионирование:** нет (нет `package.json`/файла версии; релизы не
@@ -62,34 +69,50 @@ Guide — локальный инструмент для наглядных об
 
 ## 4. Архитектура
 
-- **Слои:** HTTP-маршруты → сервисы (`qa.cjs` — панель «Чат»; рендер главной
-  и SSE — в `server.cjs`) → файловая система и OpenCode CLI.
+- **Слои:** HTTP-маршруты → сервисы (`qa.cjs` — панель «Чат»; `sessions.cjs`
+  — модель проектов/сессий; рендер главной и SSE — в `server.cjs`) →
+  файловая система и OpenCode CLI.
 - **Ключевые потоки:**
-  - Guide пишет колоду `.slides/<topic>.html`, вызывает `bind.sh` → запись в
-    `sessions.json`; сервер отдаёт `/d/<topic>`, следит за файлом и шлёт
-    `reload` по SSE (`/events?deck=<topic>`).
-  - Панель «Чат»: браузер → `POST /api/decks/<topic>/questions` → `qa.cjs`
-    запускает `opencode run --session <id>` → агент правит колоду/отвечает;
-    статус — `GET /api/decks/<topic>/state`, отмена — `/cancel`, откат —
-    `/undo-slide`.
+  - Guide пишет колоду `.slides/<session_id>.html` в корне проекта сессии;
+    сервер отдаёт `/d/<session_id>`, следит за файлом и шлёт `reload` по
+    SSE (`/events?deck=<session_id>`).
+  - Панель «Чат»: браузер → `POST /api/sessions/<session_id>/questions` →
+    `qa.cjs` запускает `opencode run --session <session_id>` → агент правит
+    колоду/отвечает; статус — `GET /api/sessions/<session_id>/state`,
+    отмена — `/tasks/<id>/cancel`, откат — `/undo-slide`.
+  - Генерация по кнопке: главная → `POST /api/sessions/<session_id>/slides`
+    (тело `{}`) → `opencode run --session <session_id> --format json
+    --auto <промпт>` (без `--agent`) пишет колоду по накопленному контексту
+    сессии; невалидный результат удаляется, успех — `200 {ok, session_id}`.
   - Субагенты Guide: Guide пишет черновик колоды → `slide-charts`/
     `slide-images` возвращают фрагменты inline `<svg>` (при необходимости) →
     `slide-designer` правит файл колоды сам (после любого изменения слайдов) →
-    `validate-deck.cjs` проверяет колоду в терминальном потоке → `bind.sh` и
-    ответ; панель «Чат» дополнительно валидирует колоду на сервере.
-  - Главная `/`: асинхронный lookup OpenCode CLI (`session list --format json`,
-    `api get /api/project`), группировка «проект → тема → колода»,
-    безопасная деградация в группу «Без проекта».
-- **Границы:** сервер слушает только `127.0.0.1`; один `.slides` текущего
-  проекта; внешние ресурсы на страницах не используются.
+    `validate-deck.cjs` проверяет колоду в терминальном потоке → ответ со
+    ссылкой на колоду; панель «Чат» дополнительно валидирует колоду на
+    сервере.
+  - Главная `/`: lookup через OpenCode CLI (`api get /api/project`,
+    `api get /api/session?parentID=null&limit=200` + курсоры), дерево
+    «проект → корневые сессии», безопасная деградация при недоступном
+    OpenCode (сообщение вместо дерева).
+- **Границы:** сервер слушает только `127.0.0.1`; колоды — в `.slides/`
+  проектов сессий; внешние ресурсы на страницах не используются.
 
 ## 5. Домены / модули
 
 - `.opencode/skills/slides/scripts/server.cjs` — HTTP-сервер: `/`,
-  `/d/<topic>`, `/events`, `/health`, `/api/decks/...`, SSE и watcher колод.
+  `/d/<session_id>`, `/events`, `/health`,
+  `/api/sessions/<session_id>/state|questions|tasks/<id>/cancel|undo-slide|slides`,
+  SSE и watcher колод.
+- `.opencode/skills/slides/scripts/sessions.cjs` — модель проектов/сессий
+  OpenCode: разбор `/api/project` и страниц `/api/session`, дерево главной
+  страницы, путь колоды `deckPath`.
 - `.opencode/skills/slides/scripts/qa.cjs` — сервис вопросов по слайдам:
   запуск и остановка `opencode run`, busy-lock, undo, guard-снимок колоды;
   `validateDeckHtml` допускает безопасное подмножество inline SVG.
+- `.opencode/skills/slides/scripts/migrate-decks.cjs` — разовая миграция
+  старых колод: по записям прежнего `.slides/.server/sessions.json`
+  переименовывает `<topic>.html` → `<session_id>.html`; идемпотентен,
+  ничего не перезаписывает, оставляет резервную копию `.bak`.
 - `.opencode/skills/slides/scripts/validate-deck.cjs` — CLI-проверка файла
   колоды по правилам `validateDeckHtml` (JSON `{ok}` / `{ok:false,reason}`).
 - `.opencode/skills/slides/scripts/guide-models.cjs` — CLI выбора моделей
@@ -97,12 +120,11 @@ Guide — локальный инструмент для наглядных об
   `.opencode/opencode.json`.
 - `.opencode/skills/slides/scripts/template.html` — шаблон страницы колоды и
   панели «Чат» (CSS для inline `<svg>`).
-- `.opencode/skills/slides/scripts/bind.sh`, `start.sh`, `stop.sh` —
-  привязка темы к сессии, запуск/остановка сервера.
-- `.opencode/agents/guide.md`, `.opencode/commands/guide-new-topic.md`,
-  `.opencode/commands/guide-models.md` — правила Guide (темы, слайды,
-  синхронизация, панель «Чат», делегирование субагентам) и команда выбора
-  моделей.
+- `.opencode/skills/slides/scripts/start.sh`, `stop.sh` — запуск/остановка
+  сервера.
+- `.opencode/agents/guide.md`, `.opencode/commands/guide-models.md` —
+  правила Guide (колода сессии, панель «Чат», делегирование субагентам) и
+  команда выбора моделей.
 - `.opencode/agents/slide-designer.md`, `slide-charts.md`, `slide-images.md` —
   субагенты Guide: финальное оформление (правит `.slides/**`), графики и
   схемы, векторные иллюстрации (возвращают фрагмент `<svg>…</svg>`).
@@ -110,9 +132,8 @@ Guide — локальный инструмент для наглядных об
   `agents.<id>.model` для трёх субагентов; сам `.opencode/opencode.json` вне
   git (в `.gitignore`).
 - `manual_docs/` — пользовательская документация (how-to, reference);
-  `topics/<topic>/` — материалы тем; `.slides/` — колоды (вне git);
-  `regression/` — реестр рисков регрессии; `docs/superpowers/` — спеки и
-  планы Guide.
+  `.slides/` — колоды (вне git); `regression/` — реестр рисков регрессии;
+  `docs/superpowers/` — спеки и планы Guide.
 
 ## 6. Ограничения и допущения
 
@@ -121,16 +142,25 @@ Guide — локальный инструмент для наглядных об
 - Ноль внешних зависимостей; Node.js ≥ 18; Bash 3.2 (macOS, без GNU-утилит).
 - Сырой stdout/stderr OpenCode CLI не логируется; внешние данные (заголовки
   сессий, имена проектов, тексты) экранируются как HTML.
-- Сервер обслуживает один проект (один каталог `.slides`).
+- Сервер один: запускается из корня проекта Guide, обслуживает
+  проекты/сессии OpenCode этой машины; колода каждой сессии лежит в
+  `.slides/` её проекта, fallback — каталог `--dir`, когда справочник
+  OpenCode недоступен.
+- Проекты и сессии OpenCode — источник данных главной; Guide их не создаёт
+  и не переименовывает.
 - Тесты используют fake-opencode и временные каталоги, не трогая `.slides`
   проекта.
 
 ## 7. Риски
 
 - **Зависимость от OpenCode CLI/API:** недоступность, таймаут или смена
-  формата → главная деградирует безопасно, чат возвращает ошибку.
+  формата → главная показывает безопасное сообщение вместо дерева,
+  генерация и чат возвращают понятные ошибки.
+- **Удалённая сессия OpenCode:** колода остаётся файлом, но генерация и
+  чат по ней возвращают «Сессия не найдена»; колода без сессии не
+  показывается на главной и не удаляется автоматически.
 - **Гонки с панелью «Чат»:** ручная правка колоды во время активного запроса
-  запрещена; переименование темы при активном вопросе откладывается.
+  запрещена.
 - **Хрупкость тестов:** дочерние процессы, таймауты, переменные окружения —
   нужны изолированные workspace и управляемые задержки.
 - **Совместимость Bash 3.2 и macOS** в скриптах.
@@ -162,9 +192,9 @@ Guide — локальный инструмент для наглядных об
 ## 10. Тестирование
 
 - Unit/интеграция: `node --test` в `.opencode/skills/slides` (`server.test.cjs`,
-  `qa.test.cjs`, `cli.test.cjs`, `guide-models.test.cjs`,
-  `validate-deck.test.cjs`), fake-opencode CLI, временные каталоги,
-  `--port 0`, управляемые задержки через control-файлы.
+  `sessions.test.cjs`, `migrate-decks.test.cjs`, `qa.test.cjs`, `cli.test.cjs`,
+  `guide-models.test.cjs`, `validate-deck.test.cjs`), fake-opencode CLI,
+  временные каталоги, `--port 0`, управляемые задержки через control-файлы.
 - E2E: ручная проверка в браузере на локальном сервере с реальными сессиями
   OpenCode — `[Manual]`.
 - Среды: локальная машина; БД и fixtures отсутствуют.
@@ -175,7 +205,8 @@ Guide — локальный инструмент для наглядных об
   умолчанию 4517, `127.0.0.1`); остановка — `stop.sh`.
 - Окружения: только локальное; Docker, CI и миграций нет.
 - Переменные окружения: `SLIDES_QA_OPENCODE_BIN` (путь к OpenCode CLI),
-  таймауты/интервалы для тестов и настроек сервера.
+  таймауты/интервалы для тестов и настроек сервера
+  (`SLIDES_QA_*`, `SLIDES_GENERATE_TIMEOUT_MS`).
 
 ## 12. Безопасность
 
@@ -206,6 +237,6 @@ Guide — локальный инструмент для наглядных об
 TEST_COMMAND: "cd .opencode/skills/slides && node --test"
 BUILD_COMMAND: "none"
 E2E_COMMAND: "none"
-LINT_COMMAND: "for f in .opencode/skills/slides/scripts/*.cjs; do node --check $f || exit 1; done; bash -n .opencode/skills/slides/scripts/bind.sh .opencode/skills/slides/scripts/start.sh .opencode/skills/slides/scripts/stop.sh"
+LINT_COMMAND: "for f in .opencode/skills/slides/scripts/*.cjs; do node --check $f || exit 1; done; bash -n .opencode/skills/slides/scripts/start.sh .opencode/skills/slides/scripts/stop.sh"
 DOCS_COVERAGE_COMMAND: "none"
 OBSERVABILITY_COVERAGE_COMMAND: "none"
