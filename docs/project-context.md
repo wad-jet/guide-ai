@@ -13,7 +13,8 @@ Guide — локальный инструмент для наглядных об
 Проект объединяет:
 
 - правила и агента Guide (`.opencode/agents/guide.md`,
-  `.opencode/commands/guide-models.md`), скилл `slides`
+  `.opencode/commands/guide-models.md`,
+  `.opencode/commands/guide-test-agents.md`), скилл `slides`
   (`.opencode/skills/slides/`);
 - локальный HTTP-сервер слайдов (`.opencode/skills/slides/scripts/server.cjs`,
   `sessions.cjs`, `qa.cjs`, `migrate-decks.cjs`, `start.sh`, `stop.sh`);
@@ -118,13 +119,17 @@ Guide — локальный инструмент для наглядных об
 - `.opencode/skills/slides/scripts/guide-models.cjs` — CLI выбора моделей
   субагентов (`list`/`current`/`set`/`unset`) в локальном
   `.opencode/opencode.json`.
+- `.opencode/skills/slides/scripts/guide-test-agents.cjs` — CLI проверки
+  субагентов Guide (`prep`/`check-designer`/`check-svg --stdin`/`cleanup`),
+  временный каталог `.slides/.server/guide-test-agents/`.
 - `.opencode/skills/slides/scripts/template.html` — шаблон страницы колоды и
   панели «Чат» (CSS для inline `<svg>`).
 - `.opencode/skills/slides/scripts/start.sh`, `stop.sh` — запуск/остановка
   сервера.
-- `.opencode/agents/guide.md`, `.opencode/commands/guide-models.md` —
-  правила Guide (колода сессии, панель «Чат», делегирование субагентам) и
-  команда выбора моделей.
+- `.opencode/agents/guide.md`, `.opencode/commands/guide-models.md`,
+  `.opencode/commands/guide-test-agents.md` — правила Guide (колода сессии,
+  панель «Чат», делегирование субагентам), команда выбора моделей и команда
+  `/guide-test-agents` для проверки субагентов.
 - `.opencode/agents/slide-designer.md`, `slide-charts.md`, `slide-images.md` —
   субагенты Guide: финальное оформление (правит `.slides/**`), графики и
   схемы, векторные иллюстрации (возвращают фрагмент `<svg>…</svg>`).
@@ -193,8 +198,9 @@ Guide — локальный инструмент для наглядных об
 
 - Unit/интеграция: `node --test` в `.opencode/skills/slides` (`server.test.cjs`,
   `sessions.test.cjs`, `migrate-decks.test.cjs`, `qa.test.cjs`, `cli.test.cjs`,
-  `guide-models.test.cjs`, `validate-deck.test.cjs`), fake-opencode CLI,
-  временные каталоги, `--port 0`, управляемые задержки через control-файлы.
+  `guide-models.test.cjs`, `guide-test-agents.test.cjs`,
+  `validate-deck.test.cjs`), fake-opencode CLI, временные каталоги, `--port 0`,
+  управляемые задержки через control-файлы.
 - E2E: ручная проверка в браузере на локальном сервере с реальными сессиями
   OpenCode — `[Manual]`.
 - Среды: локальная машина; БД и fixtures отсутствуют.
@@ -223,6 +229,11 @@ Guide — локальный инструмент для наглядных об
 - Локальный `.opencode/opencode.json` не отслеживается git (`.gitignore`);
   `/guide-models` пишет модели только в локальную копию; скрипты моделей
   валидируют вход, пишут атомарно и не логируют содержимое конфига.
+- `/guide-test-agents`: временные файлы только в
+  `.slides/.server/guide-test-agents/`; `cleanup` удаляет только известные
+  имена без рекурсии; сырой SVG передаётся в `check-svg --stdin` через heredoc
+  с закавыченным маркером без shell-интерполяции; конфиги для вердикта не
+  читаются.
 
 ## 13. Мониторинг и observability
 
