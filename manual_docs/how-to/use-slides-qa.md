@@ -56,4 +56,4 @@
 
 - [Проекты, сессии и слайды в Guide](projects-and-sessions.md)
 - [Справочник HTTP API slides-qa](../reference/slides-qa-api.md)
-- [Скилл slides](../../.opencode/skills/slides/SKILL.md)
+- [Скилл slides](../../guide/skills/slides/SKILL.md)

@@ -98,4 +98,4 @@ Guide вызывает субагентов инструментом `subagent` 
 - [Проекты, сессии и слайды в Guide](projects-and-sessions.md)
 - [Как задавать вопросы по слайдам](use-slides-qa.md)
 - [Как листать слайды](navigate-slides.md)
-- [Скилл slides](../../.opencode/skills/slides/SKILL.md)
+- [Скилл slides](../../guide/skills/slides/SKILL.md)

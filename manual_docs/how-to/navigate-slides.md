@@ -93,4 +93,4 @@
 
 - [Как задавать вопросы по слайдам](use-slides-qa.md)
 - [Проекты, сессии и слайды в Guide](projects-and-sessions.md)
-- [Скилл slides](../../.opencode/skills/slides/SKILL.md)
+- [Скилл slides](../../guide/skills/slides/SKILL.md)

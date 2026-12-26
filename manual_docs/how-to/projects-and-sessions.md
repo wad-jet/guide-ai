@@ -70,4 +70,4 @@ node .opencode/skills/slides/scripts/migrate-decks.cjs
 - [Как задавать вопросы по слайдам](use-slides-qa.md)
 - [Как листать слайды](navigate-slides.md)
 - [Справочник HTTP API slides-qa](../reference/slides-qa-api.md)
-- [Скилл slides](../../.opencode/skills/slides/SKILL.md)
+- [Скилл slides](../../guide/skills/slides/SKILL.md)
