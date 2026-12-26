@@ -10,6 +10,7 @@ const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '../../../..');
 const INSTALL = path.join(ROOT, 'guide-install.sh');
+const UPDATE = path.join(ROOT, 'guide-update.sh');
 
 const tempDirs = [];
 
@@ -75,6 +76,66 @@ function hashTree(dir) {
       .digest('hex');
     return `${rel} ${hash}`;
   });
+}
+
+function runUpdate(args, { script = UPDATE, cwd, env } = {}) {
+  const res = spawnSync('bash', [script, ...args], {
+    encoding: 'utf8',
+    cwd,
+    env,
+  });
+  if (res.error) throw res.error;
+  return res;
+}
+
+function runGit(args, { cwd, env } = {}) {
+  const res = spawnSync('git', args, { encoding: 'utf8', cwd, env });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(' ')} failed (${res.status}): ${res.stderr}`);
+  }
+  return res;
+}
+
+function makeGitFixture() {
+  const base = makeTmp();
+  const home = path.join(base, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const env = makeEnv({ HOME: home, GIT_CONFIG_NOSYSTEM: '1' });
+  const git = (args, cwd) => runGit(args, { cwd, env });
+  const src = path.join(base, 'src');
+  const remote = path.join(base, 'remote.git');
+  const clone = path.join(base, 'clone');
+
+  fs.mkdirSync(src, { recursive: true });
+  fs.cpSync(path.join(ROOT, 'guide'), path.join(src, 'guide'), { recursive: true });
+  for (const script of ['guide-install.sh', 'guide-update.sh']) {
+    const dst = path.join(src, script);
+    fs.copyFileSync(path.join(ROOT, script), dst);
+    fs.chmodSync(dst, 0o755);
+  }
+  git(['init', '-q'], src);
+  git(['config', 'user.email', 'test@example.com'], src);
+  git(['config', 'user.name', 'Test'], src);
+  git(['add', '-A'], src);
+  git(['commit', '-qm', 'init'], src);
+  const branch = git(['symbolic-ref', '--short', 'HEAD'], src).stdout.trim();
+
+  git(['init', '-q', '--bare', remote], base);
+  git(['symbolic-ref', 'HEAD', `refs/heads/${branch}`], remote);
+  git(['remote', 'add', 'origin', remote], src);
+  git(['push', '-q', '-u', 'origin', `HEAD:${branch}`], src);
+  git(['clone', '-q', remote, clone], base);
+  git(['config', 'user.email', 'test@example.com'], clone);
+  git(['config', 'user.name', 'Test'], clone);
+
+  const marker = `UPDATE_MARKER_${crypto.randomBytes(4).toString('hex')}`;
+  fs.appendFileSync(path.join(src, 'guide/agents/guide.md'), `\n<!-- ${marker} -->\n`);
+  git(['add', '-A'], src);
+  git(['commit', '-qm', 'update marker'], src);
+  git(['push', '-q', 'origin', `HEAD:${branch}`], src);
+
+  return { base, home, env, git, src, remote, clone, branch, marker };
 }
 
 test('local install copies agents, commands, skill, example; excludes test files', () => {
@@ -286,5 +347,219 @@ test('install script is bash 3.2 compatible', () => {
   ];
   for (const [pattern, label] of bash4Patterns) {
     assert.equal(pattern.test(text), false, `guide-install.sh uses Bash 4-only ${label}`);
+  }
+});
+
+test('update pulls and reinstalls', () => {
+  const fx = makeGitFixture();
+  const env = makeEnv({
+    HOME: path.join(fx.base, 'home'),
+    XDG_CONFIG_HOME: path.join(fx.base, 'xdg'),
+  });
+  const before = fx.git(['rev-parse', 'HEAD'], fx.clone).stdout.trim();
+  const res = runUpdate([], {
+    script: path.join(fx.clone, 'guide-update.sh'),
+    cwd: fx.clone,
+    env,
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  const after = fx.git(['rev-parse', 'HEAD'], fx.clone).stdout.trim();
+  assert.notEqual(after, before, 'clone HEAD should advance after pull');
+  const pulled = fs.readFileSync(path.join(fx.clone, 'guide/agents/guide.md'), 'utf8');
+  assert.ok(pulled.includes(fx.marker), 'pull should fetch marker into clone');
+  const installed = fs.readFileSync(path.join(fx.clone, '.opencode/agents/guide.md'), 'utf8');
+  assert.ok(installed.includes(fx.marker), 'installed guide.md should contain pulled marker');
+  assert.equal(installed.includes('{{OPENCODE_DIR}}'), false);
+});
+
+test('update local target is caller cwd, pull happens in repo dir', () => {
+  const fx = makeGitFixture();
+  const caller = makeTmp();
+  const env = makeEnv({
+    HOME: path.join(caller, 'home'),
+    XDG_CONFIG_HOME: path.join(caller, 'xdg'),
+  });
+  const before = fx.git(['rev-parse', 'HEAD'], fx.clone).stdout.trim();
+  const res = runUpdate([], {
+    script: path.join(fx.clone, 'guide-update.sh'),
+    cwd: caller,
+    env,
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  const after = fx.git(['rev-parse', 'HEAD'], fx.clone).stdout.trim();
+  assert.notEqual(after, before, 'pull should run in script repo dir');
+  const installed = fs.readFileSync(path.join(caller, '.opencode/agents/guide.md'), 'utf8');
+  assert.ok(installed.includes(fx.marker));
+  assert.equal(
+    fs.existsSync(path.join(fx.clone, '.opencode')),
+    false,
+    'must not install into repo dir when cwd differs',
+  );
+});
+
+test('update refuses dirty worktree and leaves install unchanged', () => {
+  const fx = makeGitFixture();
+  fs.appendFileSync(path.join(fx.clone, 'guide/agents/guide.md'), '\nlocal uncommitted edit\n');
+  const caller = makeTmp();
+  const env = makeEnv({
+    HOME: path.join(caller, 'home'),
+    XDG_CONFIG_HOME: path.join(caller, 'xdg'),
+  });
+  const headBefore = fx.git(['rev-parse', 'HEAD'], fx.clone).stdout.trim();
+
+  const fresh = runUpdate([], {
+    script: path.join(fx.clone, 'guide-update.sh'),
+    cwd: caller,
+    env,
+  });
+  assert.notEqual(fresh.status, 0);
+  assert.match(fresh.stderr, /dirty|uncommitted/i);
+  assert.equal(fresh.stderr.includes('unbound variable'), false);
+  assert.equal(fs.existsSync(path.join(caller, '.opencode')), false);
+
+  const existing = makeTmp();
+  const target = path.join(existing, '.opencode');
+  fs.mkdirSync(path.join(target, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(target, 'agents/guide.md'), 'sentinel\n');
+  fs.writeFileSync(path.join(target, 'opencode.json'), '{"sentinel":true}\n');
+  const before = hashTree(target);
+  const second = runUpdate([], {
+    script: path.join(fx.clone, 'guide-update.sh'),
+    cwd: existing,
+    env,
+  });
+  assert.notEqual(second.status, 0);
+  assert.match(second.stderr, /dirty|uncommitted/i);
+  assert.deepEqual(hashTree(target), before);
+  assert.equal(fx.git(['rev-parse', 'HEAD'], fx.clone).stdout.trim(), headBefore);
+});
+
+test('update --no-pull skips git pull', () => {
+  const fx = makeGitFixture();
+  const caller = makeTmp();
+  const env = makeEnv({
+    HOME: path.join(caller, 'home'),
+    XDG_CONFIG_HOME: path.join(caller, 'xdg'),
+  });
+  const headBefore = fx.git(['rev-parse', 'HEAD'], fx.clone).stdout.trim();
+  const res = runUpdate(['--no-pull'], {
+    script: path.join(fx.clone, 'guide-update.sh'),
+    cwd: caller,
+    env,
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  assert.equal(
+    fx.git(['rev-parse', 'HEAD'], fx.clone).stdout.trim(),
+    headBefore,
+    'HEAD must not change with --no-pull',
+  );
+  const localSource = fs.readFileSync(path.join(fx.clone, 'guide/agents/guide.md'), 'utf8');
+  assert.equal(localSource.includes(fx.marker), false);
+  const installed = fs.readFileSync(path.join(caller, '.opencode/agents/guide.md'), 'utf8');
+  assert.equal(installed, localSource.split('{{OPENCODE_DIR}}').join('.opencode'));
+  assert.equal(installed.includes(fx.marker), false);
+});
+
+test('update --global installs to global target', () => {
+  const fx = makeGitFixture();
+  const tmp = makeTmp();
+  const xdg = path.join(tmp, 'config');
+  const home = path.join(tmp, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const env = makeEnv({ HOME: home, XDG_CONFIG_HOME: xdg });
+  const res = runUpdate(['--global'], {
+    script: path.join(fx.clone, 'guide-update.sh'),
+    cwd: tmp,
+    env,
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  const target = path.join(xdg, 'opencode');
+  assert.ok(fs.existsSync(path.join(target, 'agents/guide.md')));
+  assert.ok(fs.readFileSync(path.join(target, 'agents/guide.md'), 'utf8').includes(fx.marker));
+  assert.ok(fs.existsSync(path.join(target, 'skills/slides/scripts/server.cjs')));
+  assert.equal(fs.existsSync(path.join(tmp, '.opencode')), false);
+});
+
+test('update --help exits 0; unknown flag fails', () => {
+  const tmp = makeTmp();
+  const env = makeEnv({
+    HOME: path.join(tmp, 'home'),
+    XDG_CONFIG_HOME: path.join(tmp, 'xdg'),
+  });
+  const help = runUpdate(['--help'], { cwd: tmp, env });
+  assert.equal(help.status, 0);
+  assert.ok(help.stdout.includes('--global'));
+  assert.ok(help.stdout.includes('--no-pull'));
+
+  const shortHelp = runUpdate(['-h'], { cwd: tmp, env });
+  assert.equal(shortHelp.status, 0);
+
+  const bogus = runUpdate(['--bogus'], { cwd: tmp, env });
+  assert.equal(bogus.status, 2);
+  assert.ok(bogus.stderr.trim().length > 0);
+  assert.equal(fs.existsSync(path.join(tmp, '.opencode')), false);
+});
+
+test('update fails when git pull fails and leaves install unchanged', () => {
+  const fx = makeGitFixture();
+  fs.writeFileSync(path.join(fx.clone, 'local.txt'), 'diverging local commit\n');
+  fx.git(['add', '-A'], fx.clone);
+  fx.git(['commit', '-qm', 'local divergence'], fx.clone);
+  const caller = makeTmp();
+  const env = makeEnv({
+    HOME: path.join(caller, 'home'),
+    XDG_CONFIG_HOME: path.join(caller, 'xdg'),
+  });
+  const headBefore = fx.git(['rev-parse', 'HEAD'], fx.clone).stdout.trim();
+  const res = runUpdate([], {
+    script: path.join(fx.clone, 'guide-update.sh'),
+    cwd: caller,
+    env,
+  });
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /git pull --ff-only failed/);
+  assert.equal(res.stderr.includes('unbound variable'), false);
+  assert.equal(fs.existsSync(path.join(caller, '.opencode')), false);
+  assert.equal(fx.git(['rev-parse', 'HEAD'], fx.clone).stdout.trim(), headBefore);
+});
+
+test('update without git directory skips pull and installs', () => {
+  const repo = makeTmp();
+  fs.cpSync(path.join(ROOT, 'guide'), path.join(repo, 'guide'), { recursive: true });
+  for (const script of ['guide-install.sh', 'guide-update.sh']) {
+    const dst = path.join(repo, script);
+    fs.copyFileSync(path.join(ROOT, script), dst);
+    fs.chmodSync(dst, 0o755);
+  }
+  const caller = makeTmp();
+  const env = makeEnv({
+    HOME: path.join(caller, 'home'),
+    XDG_CONFIG_HOME: path.join(caller, 'xdg'),
+  });
+  const res = runUpdate([], {
+    script: path.join(repo, 'guide-update.sh'),
+    cwd: caller,
+    env,
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  assert.ok(fs.existsSync(path.join(caller, '.opencode/agents/guide.md')));
+});
+
+test('update script is bash 3.2 compatible', () => {
+  const text = fs.readFileSync(UPDATE, 'utf8');
+  assert.ok(text.startsWith('#!/usr/bin/env bash\n'), 'shebang');
+  assert.match(text, /^set -u$/m, 'set -u');
+  const bash4Patterns = [
+    [/\bdeclare\s+-[a-zA-Z]*[AAn]/, 'associative array / nameref declare'],
+    [/\$\{[A-Za-z_][A-Za-z0-9_]*(,,|\^\^)\}/, 'case modification expansion'],
+    [/\$\{[A-Za-z_][A-Za-z0-9_]*@[A-Za-z]\}/, 'parameter transformation'],
+    [/\b(mapfile|readarray)\b/, 'mapfile/readarray'],
+    [/\blocal\s+-[a-zA-Z]*n\b/, 'local -n nameref'],
+    [/\bwait\s+-n\b/, 'wait -n'],
+    [/&>/, '&> redirection'],
+    [/\|&/, '|& pipe'],
+  ];
+  for (const [pattern, label] of bash4Patterns) {
+    assert.equal(pattern.test(text), false, `guide-update.sh uses Bash 4-only ${label}`);
   }
 });

@@ -1194,7 +1194,7 @@ test('static: guide subagents, models command and config policy', () => {
 });
 
 test('static: start/stop scripts and Bash 3.2 compatibility', () => {
-  const scripts = [START_SH, STOP_SH];
+  const scripts = [START_SH, STOP_SH, path.join(ROOT, 'guide-install.sh'), path.join(ROOT, 'guide-update.sh')];
   const bash4Patterns = [
     [/\bdeclare\s+-[a-zA-Z]*[AAn]/, 'associative array / nameref declare'],
     [/\$\{[A-Za-z_][A-Za-z0-9_]*(,,|\^\^)\}/, 'case modification expansion'],
