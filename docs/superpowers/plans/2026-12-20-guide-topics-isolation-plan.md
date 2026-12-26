@@ -4,7 +4,7 @@
 
 **Goal:** Изолировать контент тем Guide в `topics/<topic>/`, синхронизировать имя темы (slug) с заголовком сессии OpenCode, связать колоды с темами через `bind.sh`/`sessions.json` и показывать на главной странице сервера слайдов группы «проект OpenCode → тема → колода».
 
-**Architecture:** Общая `.slides/` проекта остаётся единственным хранилищем колод (одна колода на тему, `.slides/<topic>.html`). `bind.sh` связывает topic с `session_id` сессии и ужесточает правила: удаляет устаревшую запись той же сессии, отклоняет перепривязку topic чужой сессии. Сервер слайдов на `GET /` асинхронно (без блокировки event loop) запрашивает `opencode session list --format json` и `opencode api get /api/project`, группирует колоды по проекту/теме и безопасно деградирует к «Без проекта». Правила Guide описывают тему/проект, slug и переименование при каждом действии (без новых скриптов/плагинов); `manual_docs` документирует поведение; материалы книжный клуба переносятся в `topics/zapusk-knizhnogo-kluba/docs/`.
+**Architecture:** Общая `.slides/` проекта остаётся единственным хранилищем колод (одна колода на тему, `.slides/<topic>.html`). `bind.sh` связывает topic с `session_id` сессии и ужесточает правила: удаляет устаревшую запись той же сессии, отклоняет перепривязку topic чужой сессии. Сервер слайдов на `GET /` асинхронно (без блокировки event loop) запрашивает `opencode session list --format json` и `opencode api get /api/project`, группирует колоды по проекту/теме и безопасно деградирует к «Без проекта». Правила Guide описывают тему/проект, slug и переименование при каждом действии (без новых скриптов/плагинов); `manual_docs` документирует поведение; материалы темы переносятся в `topics/zapusk-knizhnogo-kluba/docs/`.
 
 **Tech Stack:** Node.js ≥ 18 (`node:test`, `node:child_process`, inline HTML/CSS), Bash 3.2 (macOS), ноль npm-зависимостей, без новых плагинов и скриптов.
 
@@ -17,7 +17,7 @@
 - `.slides/` остаётся общей папкой проекта: одна колода на тему `.slides/<topic>.html`; связь с темой — `sessions.json` (пишет `bind.sh`); `.gitignore` не меняется.
 - Контент темы — `topics/<topic>/`: предоставленные материалы в `docs/`, остальные файлы/артефакты внутри папки темы; не в корне проекта и не в корневом `docs/`.
 - Заголовок сессии OpenCode — источник истины: `opencode api get /api/session/$OPENCODE_SESSION_ID` (`data.title`); при явном имени темы Guide сразу делает `opencode api patch /api/session/$OPENCODE_SESSION_ID --data '{"title":"<тема>"}'`.
-- Slug: `[a-z0-9-]+`, нижний регистр, транслитерация кириллицы (пример: «Запуск книжный клуба книжный клуба» → `zapusk-knizhnogo-kluba`), не-буквы/цифры → дефис, повторные/краевые дефисы схлопнуть, ≤ 64 символов, пусто → `topic`; занятое имя (`.slides/`, `topics/`, `sessions.json`) → суффикс `-2`, `-3`, … (детерминированный перебор по отсортированным именам).
+- Slug: `[a-z0-9-]+`, нижний регистр, транслитерация кириллицы (пример: «Запуск книжного клуба» → `zapusk-knizhnogo-kluba`), не-буквы/цифры → дефис, повторные/краевые дефисы схлопнуть, ≤ 64 символов, пусто → `topic`; занятое имя (`.slides/`, `topics/`, `sessions.json`) → суффикс `-2`, `-3`, … (детерминированный перебор по отсортированным именам).
 - Заголовок пуст → placeholder `new-topic-<YYYYMMDD-HHMMSS>`; как только заголовок появился/изменился — переименовать папку темы и колоду и обновить привязку.
 - Папка темы Guide создаётся только после привязки колоды через `bind.sh`; перенесённая вручную `topics/zapusk-knizhnogo-kluba/` без привязки/колоды автономно не переименовывается и не перезаписывается.
 - `bind.sh`: `topic`, привязанный к другой сессии → ошибка (JSON в stderr, код 1) без изменения `sessions.json`; та же сессия — обновляет `updated_at`; другие записи той же сессии удаляются; записи других сессий сохраняются; невалидный существующий файл — ошибка без затирания; атомарность (temp+rename, mode 600), Bash 3.2, `__proto__` и прочие prototype-имена — own data entries.
@@ -26,7 +26,7 @@
 - Контракт CLI: `opencode session list --format json` → JSON-массив `{id, title, projectId, ...}` (допустима обёртка `{"data":[...]}` — нормализовать); `opencode api get /api/project` → JSON-массив `[{id, canonical, worktree?, ...}]` (тоже нормализовать `{"data":[...]}`); связь `session.projectId → project.id`.
 - HTTP API slides-qa (`/api/decks/...`, `/health`, `/d/<topic>`, `/events`), шаблон `template.html`, панель «Чат» и undo-механика не меняются; существующие тесты кроме явно перечисленных ожиданий проходят.
 - Секреты/ restricted-данные не затрагиваются; `mem`/`memory_search` отключены — пропускать молча.
-- Миграция: `git mv` 7 файлов `docs/*.md` темы книжный клуба и `intro.md` из корня в `topics/zapusk-knizhnogo-kluba/docs/`; `docs/superpowers/**` остаётся; внутренние ссылки в перенесённых файлах — относительные имена (`concept.md`, `status.md`, `decision-log.md`, `opus-analysis.md`, `roadmap.md`, `intro.md`); старые `.slides/*.html` не трогать.
+- Миграция: `git mv` 7 файлов `docs/*.md` темы книжного клуба и `intro.md` из корня в `topics/zapusk-knizhnogo-kluba/docs/`; `docs/superpowers/**` остаётся; внутренние ссылки в перенесённых файлах — относительные имена (`concept.md`, `status.md`, `decision-log.md`, `opus-analysis.md`, `roadmap.md`, `intro.md`); старые `.slides/*.html` не трогать.
 
 ## Review Focus
 
@@ -46,7 +46,7 @@
 | §5.4 `bind.sh`: защита коллизии, prune той же сессии, атомарность | Task 1 |
 | §5.5 главная страница «проект → тема → колода», CLI-контракт, async, fallback, escaping | Task 2, Task 4 |
 | §5.6 правила `guide.md` и `SKILL.md` | Task 3 |
-| §5.7 миграция книжный клуба (8 файлов + ссылки) | Task 5 |
+| §5.7 миграция темы (8 файлов + ссылки) | Task 5 |
 | §5.8 `manual_docs/` | Task 4 |
 | §6 состав изменений (без новых скриптов/плагинов) | Task 1–5 |
 | §7.1 тесты главной страницы (группировка, escaping, fallback, async, fake CLI) | Task 2 |
@@ -281,7 +281,7 @@ Expected: FAIL — новых правил/токенов нет.
 2. В «Начало новой темы» сохранить существующие фразы/токены/placeholder-файл/вводный слайд; обновить: названная тема → сразу `описана тема`, Guide делает `opencode api patch /api/session/$OPENCODE_SESSION_ID --data '{"title":"<тема>"}'`, вычисляет slug по правилу, создаёт колоду `.slides/<slug>.html` с содержательным первым слайдом, привязывает через `bind.sh`, отвечает ссылкой `#1`; тема без названия → placeholder `new-topic-<YYYYMMDD-HHMMSS>` и вводный слайд, затем при появлении заголовка переименование.
 3. Добавить раздел **«Тема, проект и рабочая папка»** с точными правилами:
    - проект — корень рабочего каталога OpenCode; темы принадлежат проекту; инструменты Guide остаются в корне; контент темы изолируется в `topics/<topic>/` (`docs/` — предоставленные материалы; остальные файлы/артефакты — внутри папки темы; не клади в корень проекта и корневой `docs/`).
-   - колода — `.slides/<topic>.html`, связь с темой — `bind.sh`/`sessions.json`; правило slug (транслитерация а→a … я→ya, нижний регистр, `[a-z0-9-]`, дефисы, ≤ 64, пусто → `topic`; пример «Запуск книжный клуба книжный клуба» → `zapusk-knizhnogo-kluba`; занятость проверять по `.slides/*.html`, папкам `topics/*` и записям `sessions.json`, затем суффикс `-2`, `-3`, … по отсортированным именам).
+   - колода — `.slides/<topic>.html`, связь с темой — `bind.sh`/`sessions.json`; правило slug (транслитерация а→a … я→ya, нижний регистр, `[a-z0-9-]`, дефисы, ≤ 64, пусто → `topic`; пример «Запуск книжного клуба» → `zapusk-knizhnogo-kluba`; занятость проверять по `.slides/*.html`, папкам `topics/*` и записям `sessions.json`, затем суффикс `-2`, `-3`, … по отсортированным именам).
    - синхронизация при каждом действии: перед работой со слайдами/файлами (и после `/guide-new-topic`) читать заголовок `opencode api get /api/session/$OPENCODE_SESSION_ID` (`data.title`); текущий topic искать в `.slides/.server/sessions.json` по `session_id`; если записи нет — новая тема (не угадывай старый slug; папки без привязки не переименовывай; перенесённую `topics/zapusk-knizhnogo-kluba/` не трогай); если файл отсутствует/невалиден — ничего не переименовывать; при изменении slug — переименовать `topics/<old>/` → `topics/<new>/` (если есть) и `.slides/<old>.html` → `.slides/<new>.html`, затем `bash .opencode/skills/slides/scripts/bind.sh <new> "$OPENCODE_SESSION_ID"`; в ответе новая ссылка.
    - отложенное переименование: перед любыми переименованиями проверить `GET /api/decks/<current>/state`; если `running` не `null` и `running.deck` равен текущей теме (включая остановку), отложить до следующего действия Guide (когда `running` станет `null`); повторить проверку непосредственно перед перемещением; если сервер не запущен/state недоступен — активного вопроса нет; пока заголовок недоступен (ошибка CLI) — не переименовывать, продолжать с текущим slug.
    - привязка до папки: **«Папка темы создаётся только после привязки колоды»** — сначала колода и `bind.sh`, затем `topics/<slug>/`; если контент нужен раньше — создать первый слайд и привязать, затем папку.
@@ -344,7 +344,7 @@ git commit -m "docs(manual): document topic workspaces and project grouping"
 
 ---
 
-### Task 5: Миграция материалов книжный клуба в `topics/zapusk-knizhnogo-kluba/docs/`
+### Task 5: Миграция материалов темы в `topics/zapusk-knizhnogo-kluba/docs/`
 
 **Files:**
 - Move (`git mv`): `docs/concept.md`, `docs/data-sources.md`, `docs/decision-log.md`, `docs/opus-analysis.md`, `docs/roadmap.md`, `docs/segment-comparison.md`, `docs/status.md`, `intro.md` → `topics/zapusk-knizhnogo-kluba/docs/`

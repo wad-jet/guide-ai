@@ -1,5 +1,16 @@
 # Документация проекта
 
+## Установка
+
+Guide ставится из этого репозитория:
+
+- глобально: `./guide-install.sh --global` (в `${XDG_CONFIG_HOME:-$HOME/.config}/opencode`);
+- локально в проект: `./guide-install.sh` (в `$PWD/.opencode`).
+
+После установки выполните `opencode reload` (или перезапустите OpenCode), а затем запустите сервер слайдов: локально `bash .opencode/skills/slides/scripts/start.sh`, глобально `bash "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/slides/scripts/start.sh"`. Обновление — `./guide-update.sh --global` или `./guide-update.sh` (флаг `--no-pull` переустанавливает без `git pull`). Подробности: [README на русском](../README.ru.md) и [README in English](../README.md).
+
+## Документация
+
 - [Проекты, сессии и слайды в Guide](how-to/projects-and-sessions.md) — дерево проектов и сессий OpenCode на главной, пометки «слайды»/«без слайдов», кнопка генерации и продолжение работы в той же сессии.
 - [Как задавать вопросы по слайдам](how-to/use-slides-qa.md) — второй интерфейс к активной OpenCode-сессии.
 - [Как листать слайды](how-to/navigate-slides.md) — кнопки навигации, счётчик, подсказки, группы слайдов и управление клавиатурой.

@@ -1,0 +1,121 @@
+# Guide — slides and discussions in OpenCode
+
+English | [Русский](README.ru.md)
+
+Guide turns long answers into short browser slides while you discuss options, comparisons, calculations and plans in [OpenCode](https://opencode.ai).
+
+## What is Guide
+
+Guide adds a visual discussion flow on top of OpenCode:
+
+- the primary `guide` agent decides when an answer deserves slides and keeps the terminal reply short with a link to the deck;
+- the `slides` skill renders a zero-dependency local deck in the browser, one deck per OpenCode session;
+- three subagents help with presentation: `slide-designer` (layout), `slide-charts` (charts and diagrams) and `slide-images` (vector illustrations);
+- the **Chat** panel on every deck lets you ask follow-up questions in the same OpenCode session, preview or roll back slide edits, and keep the discussion in one place.
+
+## Requirements
+
+- Node.js ≥ 18 (standard library only, no npm dependencies)
+- Bash 3.2+ (works on macOS and Linux)
+- OpenCode CLI
+
+## Quick start
+
+1. Clone this repository and enter its directory:
+
+   ```bash
+   git clone <repository-url>
+   cd <repository-directory>
+   ```
+
+2. Install Guide either globally or into the current project:
+
+   ```bash
+   # Global install into ${XDG_CONFIG_HOME:-$HOME/.config}/opencode
+   ./guide-install.sh --global
+
+   # Or local install into $PWD/.opencode (run from your project root)
+   ./guide-install.sh
+   ```
+
+   The installer renders `{{OPENCODE_DIR}}` in agents, commands and `SKILL.md` to the actual install directory. It never overwrites an existing `opencode.json`.
+
+3. Reload OpenCode:
+
+   ```bash
+   opencode reload
+   ```
+
+   or restart OpenCode manually if the reload command fails.
+
+4. Start the slides server:
+
+   ```bash
+   # Local install (from the project root)
+   bash .opencode/skills/slides/scripts/start.sh
+
+   # Global install (quoted for paths with spaces)
+   bash "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/slides/scripts/start.sh"
+   ```
+
+   The command prints JSON with the deck server `url`, `slides_dir`, `port` and `pid`. Repeat runs reuse a running server.
+
+Where the files are installed (`<opencode-dir>` is `.opencode` for a local install or `${XDG_CONFIG_HOME:-$HOME/.config}/opencode` for a global one):
+
+- agent: `<opencode-dir>/agents/guide.md`
+- skill: `<opencode-dir>/skills/slides/SKILL.md`
+- example configuration: `<opencode-dir>/opencode.example.json`
+
+## Commands
+
+- `/guide-models` — choose models for the `slide-designer`, `slide-charts` and `slide-images` subagents. Models are stored only in the local `<opencode-dir>/opencode.json`.
+- `/guide-test-agents` — verify all three subagents with a real dispatch and print a status table.
+
+Documentation: [manual_docs/index.md](manual_docs/index.md) (in Russian).
+
+## Update
+
+Update the checkout and reinstall from it:
+
+```bash
+# Global install
+./guide-update.sh --global
+
+# Local install: git pull runs in the repository, files install into $PWD/.opencode
+./guide-update.sh
+
+# Reinstall without running git pull --ff-only
+./guide-update.sh --global --no-pull
+```
+
+Notes:
+
+- `guide-update.sh` runs `git pull --ff-only` in the repository directory (unless `--no-pull` is passed) and refuses to update from a dirty working tree.
+- Obsolete files from previous versions in the target directory are not removed automatically; delete them manually if you need a clean install.
+- `/guide-models` started from the uninstalled `guide/` source tree returns `CONFIG_NOT_FOUND`; run it from an installed copy (or pass an explicit config with the CLI).
+
+## Repository layout
+
+- `guide/` — public Guide source: `agents/`, `commands/`, `skills/slides/` (skill, scripts and tests), `opencode.example.json`
+- `manual_docs/` — user documentation
+- `docs/superpowers/` — design specs and implementation plans
+- `regression/` — regression risk registry
+- `guide-install.sh` — local/global installer
+- `guide-update.sh` — pull and reinstall helper
+- `LICENSE` — MIT license
+
+## Privacy
+
+These local files are not part of the repository and are ignored by git:
+
+- `.opencode/opencode.json`, `.opencode/opencode.go.json`
+- `topics/`
+- `.slides/`
+- `.maestro/`
+- `TODO.md`
+
+Secrets and model settings live only in your local configuration; the public source is `guide/`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

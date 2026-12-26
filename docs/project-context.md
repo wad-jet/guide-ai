@@ -12,11 +12,12 @@ Guide — локальный инструмент для наглядных об
 
 Проект объединяет:
 
-- правила и агента Guide (`.opencode/agents/guide.md`,
-  `.opencode/commands/guide-models.md`,
-  `.opencode/commands/guide-test-agents.md`), скилл `slides`
-  (`.opencode/skills/slides/`);
-- локальный HTTP-сервер слайдов (`.opencode/skills/slides/scripts/server.cjs`,
+- правила и агента Guide (`guide/agents/guide.md`,
+  `guide/commands/guide-models.md`,
+  `guide/commands/guide-test-agents.md`), скилл `slides`
+  (`guide/skills/slides/`); `.opencode/` — локальная установка/конфиги,
+  публичный источник — `guide/`;
+- локальный HTTP-сервер слайдов (`guide/skills/slides/scripts/server.cjs`,
   `sessions.cjs`, `qa.cjs`, `migrate-decks.cjs`, `start.sh`, `stop.sh`);
 - шаблон страницы колоды с панелью «Чат» (`template.html`);
 - пользовательскую документацию (`manual_docs/`); обсуждения живут в
@@ -100,42 +101,45 @@ Guide — локальный инструмент для наглядных об
 
 ## 5. Домены / модули
 
-- `.opencode/skills/slides/scripts/server.cjs` — HTTP-сервер: `/`,
+- `guide/skills/slides/scripts/server.cjs` — HTTP-сервер: `/`,
   `/d/<session_id>`, `/events`, `/health`,
   `/api/sessions/<session_id>/state|questions|tasks/<id>/cancel|undo-slide|slides`,
   SSE и watcher колод.
-- `.opencode/skills/slides/scripts/sessions.cjs` — модель проектов/сессий
+- `guide/skills/slides/scripts/sessions.cjs` — модель проектов/сессий
   OpenCode: разбор `/api/project` и страниц `/api/session`, дерево главной
   страницы, путь колоды `deckPath`.
-- `.opencode/skills/slides/scripts/qa.cjs` — сервис вопросов по слайдам:
+- `guide/skills/slides/scripts/qa.cjs` — сервис вопросов по слайдам:
   запуск и остановка `opencode run`, busy-lock, undo, guard-снимок колоды;
   `validateDeckHtml` допускает безопасное подмножество inline SVG.
-- `.opencode/skills/slides/scripts/migrate-decks.cjs` — разовая миграция
+- `guide/skills/slides/scripts/migrate-decks.cjs` — разовая миграция
   старых колод: по записям прежнего `.slides/.server/sessions.json`
   переименовывает `<topic>.html` → `<session_id>.html`; идемпотентен,
   ничего не перезаписывает, оставляет резервную копию `.bak`.
-- `.opencode/skills/slides/scripts/validate-deck.cjs` — CLI-проверка файла
+- `guide/skills/slides/scripts/validate-deck.cjs` — CLI-проверка файла
   колоды по правилам `validateDeckHtml` (JSON `{ok}` / `{ok:false,reason}`).
-- `.opencode/skills/slides/scripts/guide-models.cjs` — CLI выбора моделей
+- `guide/skills/slides/scripts/guide-models.cjs` — CLI выбора моделей
   субагентов (`list`/`current`/`set`/`unset`) в локальном
-  `.opencode/opencode.json`.
-- `.opencode/skills/slides/scripts/guide-test-agents.cjs` — CLI проверки
+  `.opencode/opencode.json` (или `<opencode-dir>/opencode.json`);
+- `guide/skills/slides/scripts/guide-test-agents.cjs` — CLI проверки
   субагентов Guide (`prep`/`check-designer`/`check-svg --stdin`/`cleanup`),
   временный каталог `.slides/.server/guide-test-agents/`.
-- `.opencode/skills/slides/scripts/template.html` — шаблон страницы колоды и
+- `guide/skills/slides/scripts/template.html` — шаблон страницы колоды и
   панели «Чат» (CSS для inline `<svg>`).
-- `.opencode/skills/slides/scripts/start.sh`, `stop.sh` — запуск/остановка
+- `guide/skills/slides/scripts/start.sh`, `stop.sh` — запуск/остановка
   сервера.
-- `.opencode/agents/guide.md`, `.opencode/commands/guide-models.md`,
-  `.opencode/commands/guide-test-agents.md` — правила Guide (колода сессии,
+- `guide/agents/guide.md`, `guide/commands/guide-models.md`,
+  `guide/commands/guide-test-agents.md` — правила Guide (колода сессии,
   панель «Чат», делегирование субагентам), команда выбора моделей и команда
   `/guide-test-agents` для проверки субагентов.
-- `.opencode/agents/slide-designer.md`, `slide-charts.md`, `slide-images.md` —
+- `guide/agents/slide-designer.md`, `slide-charts.md`, `slide-images.md` —
   субагенты Guide: финальное оформление (правит `.slides/**`), графики и
   схемы, векторные иллюстрации (возвращают фрагмент `<svg>…</svg>`).
-- `.opencode/opencode.example.json` — пример локальной конфигурации с
+- `guide/opencode.example.json` — пример локальной конфигурации с
   `agents.<id>.model` для трёх субагентов; сам `.opencode/opencode.json` вне
   git (в `.gitignore`).
+- `guide/` — публичный источник Guide (агенты, команды, скилл slides и
+  тесты); `.opencode/` — локальная установка/конфиги, обновляется скриптами
+  `guide-install.sh` / `guide-update.sh`.
 - `manual_docs/` — пользовательская документация (how-to, reference);
   `.slides/` — колоды (вне git); `regression/` — реестр рисков регрессии;
   `docs/superpowers/` — спеки и планы Guide.
@@ -196,9 +200,9 @@ Guide — локальный инструмент для наглядных об
 
 ## 10. Тестирование
 
-- Unit/интеграция: `node --test` в `.opencode/skills/slides` (`server.test.cjs`,
+- Unit/интеграция: `node --test` в `guide/skills/slides` (`server.test.cjs`,
   `sessions.test.cjs`, `migrate-decks.test.cjs`, `qa.test.cjs`, `cli.test.cjs`,
-  `guide-models.test.cjs`, `guide-test-agents.test.cjs`,
+  `install.test.cjs`, `guide-models.test.cjs`, `guide-test-agents.test.cjs`,
   `validate-deck.test.cjs`), fake-opencode CLI, временные каталоги, `--port 0`,
   управляемые задержки через control-файлы.
 - E2E: ручная проверка в браузере на локальном сервере с реальными сессиями
@@ -207,8 +211,10 @@ Guide — локальный инструмент для наглядных об
 
 ## 11. Развёртывание и окружения
 
-- Локальный запуск: `bash .opencode/skills/slides/scripts/start.sh` (порт по
-  умолчанию 4517, `127.0.0.1`); остановка — `stop.sh`.
+- Локальный запуск: `bash .opencode/skills/slides/scripts/start.sh` после
+  `./guide-install.sh` (порт по умолчанию 4517, `127.0.0.1`); остановка —
+  `stop.sh`. Глобальная установка — `./guide-install.sh --global`, запуск —
+  `bash "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/slides/scripts/start.sh"`.
 - Окружения: только локальное; Docker, CI и миграций нет.
 - Переменные окружения: `SLIDES_QA_OPENCODE_BIN` (путь к OpenCode CLI),
   таймауты/интервалы для тестов и настроек сервера
@@ -229,6 +235,10 @@ Guide — локальный инструмент для наглядных об
 - Локальный `.opencode/opencode.json` не отслеживается git (`.gitignore`);
   `/guide-models` пишет модели только в локальную копию; скрипты моделей
   валидируют вход, пишут атомарно и не логируют содержимое конфига.
+- `.opencode/` — локальная установка/конфиги (вне git); публичный источник
+  Guide — `guide/`; установка и обновление — `guide-install.sh` /
+  `guide-update.sh`; установщик никогда не перезаписывает `opencode.json` и
+  не устанавливает `*.test.cjs`.
 - `/guide-test-agents`: временные файлы только в
   `.slides/.server/guide-test-agents/`; `cleanup` удаляет только известные
   имена без рекурсии; сырой SVG передаётся в `check-svg --stdin` через heredoc
@@ -245,9 +255,9 @@ Guide — локальный инструмент для наглядных об
 ## 14. Commands
 
 ### Default (root)
-TEST_COMMAND: "cd .opencode/skills/slides && node --test"
+TEST_COMMAND: "cd guide/skills/slides && node --test"
 BUILD_COMMAND: "none"
 E2E_COMMAND: "none"
-LINT_COMMAND: "for f in .opencode/skills/slides/scripts/*.cjs; do node --check $f || exit 1; done; bash -n .opencode/skills/slides/scripts/start.sh .opencode/skills/slides/scripts/stop.sh"
+LINT_COMMAND: "for f in guide/skills/slides/scripts/*.cjs; do node --check \"$f\" || exit 1; done; bash -n guide/skills/slides/scripts/start.sh guide/skills/slides/scripts/stop.sh guide-install.sh guide-update.sh"
 DOCS_COVERAGE_COMMAND: "none"
 OBSERVABILITY_COVERAGE_COMMAND: "none"

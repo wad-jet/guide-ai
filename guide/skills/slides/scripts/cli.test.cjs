@@ -1404,3 +1404,39 @@ test('static: guide sources use OPENCODE_DIR token and no literal .opencode path
     assert.equal(text.includes('.opencode/'), false, `${rel} must not contain literal .opencode/`);
   }
 });
+
+test('static: publication docs, license, gitignore and privacy contract', () => {
+  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  const readmeRu = fs.readFileSync(path.join(ROOT, 'README.ru.md'), 'utf8');
+  const license = fs.readFileSync(path.join(ROOT, 'LICENSE'), 'utf8');
+  for (const [name, text] of [['README.md', readme], ['README.ru.md', readmeRu]]) {
+    for (const token of ['guide-install.sh', 'guide-update.sh', '--global', '--no-pull', 'opencode reload', 'manual_docs/index.md']) {
+      assert.ok(text.includes(token), `${name} should include ${token}`);
+    }
+  }
+  assert.ok(readme.includes('README.ru.md'), 'README.md links README.ru.md');
+  assert.ok(readmeRu.includes('README.md'), 'README.ru.md links README.md');
+  assert.match(license, /MIT License/);
+  assert.match(license, /2026/);
+  assert.match(license, /Oleg Demidov/);
+  const ignoreLines = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8').split('\n').map((l) => l.trim());
+  assert.equal(ignoreLines.includes('/.opencode/opencode.json'), false, 'duplicate opencode.json ignore removed');
+  assert.ok(ignoreLines.includes('/.opencode/'));
+  assert.ok(ignoreLines.includes('/topics/'));
+  const publicFiles = [];
+  for (const dir of ['docs/superpowers', 'manual_docs', 'regression']) {
+    const walk = (d) => {
+      for (const e of fs.readdirSync(path.join(ROOT, d), { withFileTypes: true })) {
+        const rel = path.join(d, e.name);
+        if (e.isDirectory()) walk(rel);
+        else if (e.name.endsWith('.md')) publicFiles.push(rel);
+      }
+    };
+    walk(dir);
+  }
+  publicFiles.push('README.md', 'README.ru.md');
+  for (const rel of publicFiles) {
+    const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.equal(/zapusk-knizhnogo-kluba|книжный клуб|книжный клуб/i.test(text), false, `${rel} mentions confidential topic`);
+  }
+});

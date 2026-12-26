@@ -18,7 +18,7 @@
 - В исходниках `guide/agents/*.md`, `guide/commands/*.md`, `guide/skills/slides/SKILL.md` каждый рантайм-путь к скриптам/конфигу записывается как `"{{OPENCODE_DIR}}/..."` в кавычках (путь с пробелами не ломает команду); литеральное `.opencode/` в этих файлах запрещено; в установленных файлах запрещён `{{OPENCODE_DIR}}`.
 - Установщик НИКОГДА не перезаписывает `<target>/opencode.json` (и не создаёт его); тестовые `*.test.cjs` в установку не попадают; чужие/устаревшие файлы в target не удаляются.
 - После переезда `.opencode/` и `topics/` не отслеживаются git; локальные `.opencode/opencode.json`, `.opencode/opencode.go.json`, `.opencode/opencode.free.json` (если есть), `topics/` остаются на диске. Никогда не выполнять `git reset --hard` и не удалять эти файлы с диска.
-- Упоминания конфиденциальной темы (`zapusk-knizhnogo-kluba`, «книжный клуб/книжный клуба книжный клуба», «книжный клуб») запрещены в публичных документах — заменяются нейтральными примерами: «Запуск книжного клуба» → `zapusk-knizhnogo-kluba`.
+- Упоминания конфиденциальной темы (её slug и русские названия) запрещены в публичных документах — заменяются нейтральным примером: «Запуск книжного клуба» → `zapusk-knizhnogo-kluba`.
 - Все команды тестов запускаются из корня репозитория (`/Users/odemidov/dev/startup`), если не указано иное.
 
 ## Review Focus
@@ -54,7 +54,7 @@ git mv .opencode/commands guide/commands
 git mv .opencode/skills guide/skills
 git mv .opencode/opencode.example.json guide/opencode.example.json
 git rm --cached -r topics .opencode
-test -f .opencode/opencode.json && test -f topics/zapusk-knizhnogo-kluba/docs/intro.md
+test -f .opencode/opencode.json && test -f topics/<topic>/docs/intro.md
 git ls-files topics .opencode   # должно быть пусто
 ```
 
@@ -334,7 +334,8 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
   publicFiles.push('README.md', 'README.ru.md');
   for (const rel of publicFiles) {
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.equal(/zapusk-knizhnogo-kluba|книжный клуб|книжный клуб/i.test(text), false, `${rel} mentions confidential topic`);
+    // regex из брифа запрещает slug и русские названия конфиденциальной темы
+    assert.equal(CONFIDENTIAL_TOPIC_PATTERN.test(text), false, `${rel} mentions confidential topic`);
   }
 });
 ```
@@ -372,11 +373,9 @@ Expected: FAIL — README/README.ru/LICENSE отсутствуют, в публ�
 - [ ] **Step 5: Вычистить упоминания конфиденциальной темы**
 
 В файлах `docs/superpowers/plans/2026-12-20-guide-topics-isolation-plan.md`, `docs/superpowers/specs/2026-12-20-guide-topics-isolation-design.md`, `docs/superpowers/specs/2026-12-22-session-slides-design.md`, `manual_docs/how-to/projects-and-sessions.md`:
-- `zapusk-knizhnogo-kluba` → `zapusk-knizhnogo-kluba`;
-- «Запуск книжный клуба книжный клуба» → «Запуск книжного клуба»;
-- «книжный клуба книжный клуба» / «книжный клуба» → «книжного клуба» / «книжного клуба» (по смыслу фразы, например «Продолжить обсуждение запуска книжного клуба»);
-- «материалы книжный клуба» → «материалы темы»; прочие «книжный клуб/книжный клуб» → нейтральные «книжный клуб/тема».
-Проверка: `grep -rniE 'книжный клуб|книжный клуб|marketplejsa' docs manual_docs regression README.md README.ru.md` — пусто.
+- slug и русские названия конфиденциальной темы → нейтральный пример «Запуск книжного клуба» → `zapusk-knizhnogo-kluba` (по смыслу фразы, например «Продолжить обсуждение запуска книжного клуба»);
+- «материалы конфиденциальной темы» → «материалы темы»; прочие упоминания → нейтральные «книжный клуб/тема».
+Проверка: `grep -rniE '<regex из static-контракта cli.test.cjs>' docs manual_docs regression README.md README.ru.md` — пусто.
 
 - [ ] **Step 6: Прогнать полный набор тестов и линт**
 
