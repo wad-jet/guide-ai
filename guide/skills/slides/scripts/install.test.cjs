@@ -1,0 +1,290 @@
+'use strict';
+
+const { test, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const ROOT = path.resolve(__dirname, '../../../..');
+const INSTALL = path.join(ROOT, 'guide-install.sh');
+
+const tempDirs = [];
+
+function makeTmp() {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'slides-install-')));
+  tempDirs.push(dir);
+  return dir;
+}
+
+after(() => {
+  for (const dir of tempDirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+});
+
+function makeEnv(overrides = {}) {
+  const env = { ...process.env };
+  delete env.XDG_CONFIG_HOME;
+  delete env.HOME;
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) {
+      delete env[key];
+    } else {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+function runInstall(args, { cwd, env } = {}) {
+  const res = spawnSync('bash', [INSTALL, ...args], {
+    encoding: 'utf8',
+    cwd,
+    env,
+  });
+  if (res.error) throw res.error;
+  return res;
+}
+
+function listFiles(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const out = [];
+  const walk = (current) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else out.push(path.relative(dir, full).split(path.sep).join('/'));
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
+
+function hashTree(dir) {
+  return listFiles(dir).map((rel) => {
+    const hash = crypto
+      .createHash('sha256')
+      .update(fs.readFileSync(path.join(dir, rel)))
+      .digest('hex');
+    return `${rel} ${hash}`;
+  });
+}
+
+test('local install copies agents, commands, skill, example; excludes test files', () => {
+  const tmp = makeTmp();
+  const res = runInstall([], {
+    cwd: tmp,
+    env: makeEnv({ HOME: path.join(tmp, 'home'), XDG_CONFIG_HOME: path.join(tmp, 'xdg') }),
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  assert.equal(res.stderr, '');
+  const target = path.join(tmp, '.opencode');
+  assert.ok(res.stdout.includes(target), `stdout should print target: ${res.stdout}`);
+  assert.match(res.stdout, /Installed \d+ file\(s\) into /);
+
+  for (const rel of [
+    'agents/guide.md',
+    'agents/slide-designer.md',
+    'agents/slide-charts.md',
+    'agents/slide-images.md',
+    'commands/guide-models.md',
+    'commands/guide-test-agents.md',
+    'skills/slides/SKILL.md',
+    'skills/slides/scripts/server.cjs',
+    'skills/slides/scripts/guide-models.cjs',
+    'skills/slides/scripts/start.sh',
+    'skills/slides/scripts/stop.sh',
+    'skills/slides/scripts/template.html',
+    'opencode.example.json',
+  ]) {
+    assert.ok(fs.existsSync(path.join(target, rel)), `missing ${rel}`);
+  }
+
+  const installed = listFiles(target);
+  assert.equal(
+    installed.some((rel) => rel.endsWith('.test.cjs')),
+    false,
+    `test files must be excluded: ${installed.join(', ')}`,
+  );
+  assert.equal(fs.existsSync(path.join(target, 'opencode.json')), false);
+});
+
+test('local install renders token to .opencode and quotes commands', () => {
+  const tmp = makeTmp();
+  const res = runInstall([], {
+    cwd: tmp,
+    env: makeEnv({ HOME: path.join(tmp, 'home'), XDG_CONFIG_HOME: path.join(tmp, 'xdg') }),
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  const guide = fs.readFileSync(path.join(tmp, '.opencode/agents/guide.md'), 'utf8');
+  assert.ok(guide.includes('".opencode/skills/slides/scripts/start.sh"'));
+  assert.equal(guide.includes('{{OPENCODE_DIR}}'), false);
+  for (const rel of [
+    'agents/guide.md',
+    'agents/slide-designer.md',
+    'agents/slide-charts.md',
+    'agents/slide-images.md',
+    'commands/guide-models.md',
+    'commands/guide-test-agents.md',
+    'skills/slides/SKILL.md',
+  ]) {
+    const text = fs.readFileSync(path.join(tmp, '.opencode', rel), 'utf8');
+    assert.equal(text.includes('{{OPENCODE_DIR}}'), false, `${rel} still has token`);
+  }
+});
+
+test('global install respects absolute XDG_CONFIG_HOME incl. space', () => {
+  const tmp = makeTmp();
+  const xdg = path.join(tmp, 'Library', 'Application Support');
+  const home = path.join(tmp, 'home');
+  fs.mkdirSync(xdg, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  const sourceBefore = fs.readFileSync(path.join(ROOT, 'guide/agents/guide.md'), 'utf8');
+  const res = runInstall(['--global'], {
+    cwd: tmp,
+    env: makeEnv({ HOME: home, XDG_CONFIG_HOME: xdg }),
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  const target = path.join(xdg, 'opencode');
+  assert.ok(res.stdout.includes(target), `stdout should print target: ${res.stdout}`);
+  assert.ok(fs.existsSync(path.join(target, 'agents/guide.md')));
+  assert.ok(fs.existsSync(path.join(target, 'skills/slides/scripts/start.sh')));
+  const guide = fs.readFileSync(path.join(target, 'agents/guide.md'), 'utf8');
+  assert.ok(guide.includes(`"${target}/skills/slides/scripts/start.sh"`));
+  assert.equal(guide.includes('{{OPENCODE_DIR}}'), false);
+  assert.equal(
+    fs.readFileSync(path.join(ROOT, 'guide/agents/guide.md'), 'utf8'),
+    sourceBefore,
+    'source token must remain',
+  );
+  assert.ok(sourceBefore.includes('{{OPENCODE_DIR}}'));
+  assert.equal(fs.existsSync(path.join(target, 'opencode.json')), false);
+  assert.equal(fs.existsSync(path.join(home, '.config/opencode')), false);
+});
+
+test('global install falls back to HOME/.config/opencode', () => {
+  const tmp = makeTmp();
+  const home = path.join(tmp, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const res = runInstall(['--global'], { cwd: tmp, env: makeEnv({ HOME: home }) });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  const target = path.join(home, '.config/opencode');
+  assert.ok(res.stdout.includes(target));
+  assert.ok(fs.existsSync(path.join(target, 'agents/guide.md')));
+  assert.ok(fs.existsSync(path.join(target, 'skills/slides/scripts/server.cjs')));
+  assert.ok(fs.existsSync(path.join(target, 'opencode.example.json')));
+});
+
+test('global install validates env', () => {
+  const tmp = makeTmp();
+  const noEnv = runInstall(['--global'], { cwd: tmp, env: makeEnv({}) });
+  assert.notEqual(noEnv.status, 0);
+  assert.ok(noEnv.stderr.trim().length > 0, 'stderr should explain missing env');
+  assert.equal(noEnv.stderr.includes('unbound variable'), false);
+  assert.equal(fs.existsSync(path.join(tmp, '.opencode')), false);
+
+  const relative = runInstall(['--global'], {
+    cwd: tmp,
+    env: makeEnv({ HOME: path.join(tmp, 'home'), XDG_CONFIG_HOME: 'relative/config' }),
+  });
+  assert.notEqual(relative.status, 0);
+  assert.match(relative.stderr, /XDG_CONFIG_HOME/);
+  assert.equal(relative.stderr.includes('unbound variable'), false);
+  assert.equal(fs.existsSync(path.join(tmp, 'home/.config/opencode')), false);
+  assert.equal(fs.existsSync(path.join(tmp, 'relative')), false);
+});
+
+test('existing opencode.json and foreign files are never overwritten/deleted', () => {
+  const tmp = makeTmp();
+  const home = path.join(tmp, 'home');
+  const xdg = path.join(tmp, 'xdg');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(xdg, { recursive: true });
+  const localTarget = path.join(tmp, '.opencode');
+  fs.mkdirSync(path.join(localTarget, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(localTarget, 'opencode.json'), '{"sentinel":true}\n');
+  fs.writeFileSync(path.join(localTarget, 'agents/custom.md'), 'sentinel\n');
+
+  const local = runInstall([], { cwd: tmp, env: makeEnv({ HOME: home, XDG_CONFIG_HOME: xdg }) });
+  assert.equal(local.status, 0, `stderr: ${local.stderr}`);
+  assert.equal(
+    fs.readFileSync(path.join(localTarget, 'opencode.json'), 'utf8'),
+    '{"sentinel":true}\n',
+  );
+  assert.equal(fs.readFileSync(path.join(localTarget, 'agents/custom.md'), 'utf8'), 'sentinel\n');
+
+  const globalTarget = path.join(xdg, 'opencode');
+  fs.mkdirSync(globalTarget, { recursive: true });
+  fs.writeFileSync(path.join(globalTarget, 'opencode.json'), '{"globalSentinel":true}\n');
+  fs.writeFileSync(path.join(globalTarget, 'foreign.txt'), 'foreign\n');
+  const globalRes = runInstall(['--global'], {
+    cwd: tmp,
+    env: makeEnv({ HOME: home, XDG_CONFIG_HOME: xdg }),
+  });
+  assert.equal(globalRes.status, 0, `stderr: ${globalRes.stderr}`);
+  assert.equal(
+    fs.readFileSync(path.join(globalTarget, 'opencode.json'), 'utf8'),
+    '{"globalSentinel":true}\n',
+  );
+  assert.equal(fs.readFileSync(path.join(globalTarget, 'foreign.txt'), 'utf8'), 'foreign\n');
+});
+
+test('scripts are executable; reinstall is idempotent', () => {
+  const tmp = makeTmp();
+  const env = makeEnv({ HOME: path.join(tmp, 'home'), XDG_CONFIG_HOME: path.join(tmp, 'xdg') });
+  const first = runInstall([], { cwd: tmp, env });
+  assert.equal(first.status, 0, `stderr: ${first.stderr}`);
+  const target = path.join(tmp, '.opencode');
+  const start = path.join(target, 'skills/slides/scripts/start.sh');
+  const stop = path.join(target, 'skills/slides/scripts/stop.sh');
+  assert.notEqual(fs.statSync(start).mode & 0o111, 0);
+  assert.notEqual(fs.statSync(stop).mode & 0o111, 0);
+
+  const firstList = listFiles(target);
+  const firstHashes = hashTree(target);
+  const second = runInstall([], { cwd: tmp, env });
+  assert.equal(second.status, 0, `stderr: ${second.stderr}`);
+  assert.deepEqual(listFiles(target), firstList);
+  assert.deepEqual(hashTree(target), firstHashes);
+  assert.notEqual(fs.statSync(start).mode & 0o111, 0);
+  assert.notEqual(fs.statSync(stop).mode & 0o111, 0);
+});
+
+test('--help exits 0; unknown flag fails', () => {
+  const tmp = makeTmp();
+  const env = makeEnv({ HOME: path.join(tmp, 'home'), XDG_CONFIG_HOME: path.join(tmp, 'xdg') });
+  const help = runInstall(['--help'], { cwd: tmp, env });
+  assert.equal(help.status, 0);
+  assert.ok(help.stdout.includes('--global'));
+
+  const bogus = runInstall(['--bogus'], { cwd: tmp, env });
+  assert.notEqual(bogus.status, 0);
+  assert.ok(bogus.stderr.trim().length > 0);
+  assert.equal(fs.existsSync(path.join(tmp, '.opencode')), false);
+});
+
+test('install script is bash 3.2 compatible', () => {
+  const text = fs.readFileSync(INSTALL, 'utf8');
+  assert.ok(text.startsWith('#!/usr/bin/env bash\n'), 'shebang');
+  assert.match(text, /^set -u$/m, 'set -u');
+  const bash4Patterns = [
+    [/\bdeclare\s+-[a-zA-Z]*[AAn]/, 'associative array / nameref declare'],
+    [/\$\{[A-Za-z_][A-Za-z0-9_]*(,,|\^\^)\}/, 'case modification expansion'],
+    [/\$\{[A-Za-z_][A-Za-z0-9_]*@[A-Za-z]\}/, 'parameter transformation'],
+    [/\b(mapfile|readarray)\b/, 'mapfile/readarray'],
+    [/\blocal\s+-[a-zA-Z]*n\b/, 'local -n nameref'],
+    [/\bwait\s+-n\b/, 'wait -n'],
+    [/&>/, '&> redirection'],
+    [/\|&/, '|& pipe'],
+  ];
+  for (const [pattern, label] of bash4Patterns) {
+    assert.equal(pattern.test(text), false, `guide-install.sh uses Bash 4-only ${label}`);
+  }
+});
