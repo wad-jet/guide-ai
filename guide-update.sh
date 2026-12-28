@@ -43,15 +43,19 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-if [ "$NO_PULL" -eq 0 ] && [ -d "$REPO_DIR/.git" ]; then
-  status="$(git -C "$REPO_DIR" status --porcelain)"
-  if [ -n "$status" ]; then
-    echo "Working tree in $REPO_DIR is dirty; commit or stash changes before updating." >&2
-    exit 1
-  fi
-  if ! git -C "$REPO_DIR" pull --ff-only; then
-    echo "git pull --ff-only failed in $REPO_DIR" >&2
-    exit 1
+if [ "$NO_PULL" -eq 0 ]; then
+  if ! git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "guide-update.sh: $REPO_DIR is not a git work tree; skipping git pull" >&2
+  else
+    status="$(git -C "$REPO_DIR" status --porcelain)"
+    if [ -n "$status" ]; then
+      echo "Working tree in $REPO_DIR is dirty; commit or stash changes before updating." >&2
+      exit 1
+    fi
+    if ! git -C "$REPO_DIR" pull --ff-only; then
+      echo "git pull --ff-only failed in $REPO_DIR" >&2
+      exit 1
+    fi
   fi
 fi
 

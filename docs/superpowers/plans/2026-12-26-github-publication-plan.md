@@ -4,7 +4,7 @@
 
 **Goal:** Подготовить Guide к публикации в GitHub: публичный исходник в `guide/`, install/update-скрипты с `--global`, README на двух языках, MIT-лицензия, очистка конфиденциальных данных из истории git.
 
-**Architecture:** Подход A — переносим продукт Guide из `.opencode/` в публичную папку `guide/` (структура повторяет `.opencode/`). Рантайм-пути в исходниках `guide/*.md` задаются токеном `{{OPENCODE_DIR}}`, который `guide-install.sh` подставляет при копировании: локально — `.opencode`, с `--global` — абсолютный путь `${XDG_CONFIG_HOME:-$HOME/.config}/opencode`. `guide-update.sh` делает `git pull --ff-only` (если не `--no-pull`) и вызывает install. После merge история git переписывается (`filter-branch`), удаляя `topics/` и `.opencode/` из всех коммитов.
+**Architecture:** Подход A — переносим продукт Guide из `.opencode/` в публичную папку `guide/` (структура повторяет `.opencode/`). Рантайм-пути в исходниках `guide/*.md` задаются токеном `{{OPENCODE_DIR}}`, который `guide-install.sh` подставляет при копировании: локально — `.opencode`, с `--global` — абсолютный путь `${XDG_CONFIG_HOME:-$HOME/.config}/opencode`. `guide-update.sh` делает `git pull --ff-only` (если не `--no-pull`) и вызывает install. После merge история git переписывается (`filter-branch` с `--tree-filter`/`--msg-filter`), удаляя `topics/`, `.opencode/` и исторические пути конфиденциальной темы из всех коммитов и вычищая идентификаторы темы из содержимого файлов и сообщений коммитов.
 
 **Tech Stack:** Bash 3.2 (macOS), Node.js ≥ 18 (только `node:test`, без npm-зависимостей), git, Markdown.
 
@@ -301,7 +301,7 @@ git commit -m "feat: add guide-update.sh and Bash 3.2 contract for root scripts"
 
 - [ ] **Step 1: Добавить падающие статические контракты в `cli.test.cjs`**
 
-Константу `CONFIDENTIAL_TOPIC_PATTERN` определить в `cli.test.cjs`: весь slug и оба русских названия кодировать через `String.fromCharCode(...)`, без plaintext-литералов в опубликованном исходнике. Публичные файлы включают также `guide/**/*.md`.
+Константу `CONFIDENTIAL_TOPIC_PATTERN` определить в `cli.test.cjs`: весь slug и оба русских названия кодировать через `String.fromCharCode(...)`, без plaintext-литералов в опубликованном исходнике. Публичные файлы включают также `guide/**/*.md`, `docs/project-context.md` и `LICENSE`.
 
 ```js
 test('static: publication docs, license, gitignore and privacy contract', () => {
@@ -334,7 +334,7 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
     };
     walk(dir);
   }
-  publicFiles.push('README.md', 'README.ru.md');
+  publicFiles.push('README.md', 'README.ru.md', 'docs/project-context.md', 'LICENSE');
   for (const rel of publicFiles) {
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     // CONFIDENTIAL_TOPIC_PATTERN определён выше из char-кодов (без plaintext)
@@ -401,12 +401,12 @@ git commit -m "docs: add README, MIT license, update paths and scrub confidentia
 ### Task 5: Переписывание истории git (ВЫПОЛНЯТЬ ТОЛЬКО ПОСЛЕ MERGE В `main`, шаг 18)
 
 **Files:**
-- Modify (history): refs/reflog/objects `.git` (пути `topics/`, `.opencode/` удаляются из всех коммитов)
+- Modify (history): refs/reflog/objects `.git` (пути `topics/`, `.opencode/` и исторические пути конфиденциальной темы удаляются из всех коммитов; содержимое файлов и сообщения коммитов вычищаются от идентификаторов темы)
 - No source files changed; working-tree copies `topics/`, `.opencode/` preserved.
 
 **Interfaces:**
 - Consumes: merged `main` (Tasks 1–4).
-- Produces: чистая история без `topics/` и `.opencode/`; локальные конфиденциальные файлы на диске сохранены.
+- Produces: чистая история без `topics/`, `.opencode/` и исторических путей/идентификаторов конфиденциальной темы (в файлах всех ревизий и сообщениях коммитов); локальные конфиденциальные файлы на диске сохранены.
 
 - [ ] **Step 1: Pre-flight перед rewrite**
 
@@ -417,16 +417,152 @@ git ls-files topics .opencode     # пусто
 git rev-list --count --all        # > 0
 mkdir -p "$(dirname "$PWD")/guide-git-backups"
 cp -a .git "$(dirname "$PWD")/guide-git-backups/git-backup-2026-12-26"
+SCRUB_DIR="$(dirname "$PWD")/guide-git-backups/scrub-2026-12-26"
+mkdir -p "$SCRUB_DIR"
+cat > "$SCRUB_DIR/scrub.cjs" <<'NODE'
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+
+const patternFile = path.join(__dirname, 'pattern.json');
+const mode = process.argv[2];
+
+function fail(message) {
+  process.stderr.write(message + '\n');
+  process.exit(1);
+}
+
+function extract(cliTestPath) {
+  const text = fs.readFileSync(cliTestPath, 'utf8');
+  const start = text.indexOf('const CONFIDENTIAL_TOPIC_PATTERN');
+  if (start < 0) fail('CONFIDENTIAL_TOPIC_PATTERN not found');
+  const end = text.indexOf(');', start);
+  if (end < 0) fail('CONFIDENTIAL_TOPIC_PATTERN end not found');
+  const block = text.slice(start, end);
+  const re = /String\.fromCharCode\(([^)]*)\)/g;
+  const sources = [];
+  let match;
+  while ((match = re.exec(block)) !== null) {
+    const codes = match[1].split(',').map((token) => token.trim()).filter(Boolean).map((token) => {
+      if (!/^0x[0-9a-f]+$/i.test(token)) fail('unexpected char-code token: ' + token);
+      return parseInt(token, 16);
+    });
+    if (codes.length === 0) fail('empty char-code array');
+    sources.push(String.fromCharCode.apply(null, codes));
+  }
+  if (sources.length !== 3) fail('expected 3 encoded identifiers, got ' + sources.length);
+  const replacements = ['zapusk-knizhnogo-kluba', 'книжный клуб', 'книжный клуб'];
+  fs.writeFileSync(patternFile, JSON.stringify({ sources, replacements }), 'utf8');
+  process.stdout.write('extracted ' + sources.length + ' identifiers\n');
+}
+
+function load() {
+  if (!fs.existsSync(patternFile)) fail('pattern.json not found; run extract first');
+  const data = JSON.parse(fs.readFileSync(patternFile, 'utf8'));
+  if (!Array.isArray(data.sources) || data.sources.length !== 3) fail('invalid pattern.json');
+  return data;
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function scrubText(text, data) {
+  let out = text;
+  for (let i = 0; i < data.sources.length; i++) {
+    out = out.replace(new RegExp(escapeRegExp(data.sources[i]), 'gi'), data.replacements[i]);
+  }
+  return out;
+}
+
+function scrubTree(dir, data) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === '.git') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      scrubTree(full, data);
+    } else if (entry.isFile()) {
+      const buf = fs.readFileSync(full);
+      if (buf.includes(0)) continue;
+      const text = buf.toString('utf8');
+      const next = scrubText(text, data);
+      if (next !== text) fs.writeFileSync(full, next, 'utf8');
+    }
+  }
+}
+
+function scrubMessage() {
+  const data = load();
+  let text = fs.readFileSync(0, 'utf8');
+  text = scrubText(text, data);
+  text = text.replace(
+    /^docs\(topics\): move .+ materials into topic workspace$/gm,
+    'docs(topics): move topic materials into topic workspace'
+  );
+  process.stdout.write(text);
+}
+
+function scan() {
+  const data = load();
+  const needles = data.sources.map((source) => source.toLowerCase());
+  const check = (label, value) => {
+    const haystack = (Buffer.isBuffer(value) ? value.toString('utf8') : String(value)).toLowerCase();
+    for (const needle of needles) {
+      if (haystack.indexOf(needle) !== -1) fail('FOUND confidential identifier in ' + label);
+    }
+  };
+  const logOut = execFileSync('git', ['log', '--all', '-p', '--pretty=fuller'], {
+    encoding: 'utf8',
+    maxBuffer: 1024 * 1024 * 512,
+  });
+  check('git log --all -p', logOut);
+  const objects = execFileSync('git', ['rev-list', '--all', '--objects'], {
+    encoding: 'utf8',
+    maxBuffer: 1024 * 1024 * 64,
+  }).split('\n').map((line) => line.trim().split(/\s+/)[0]).filter(Boolean);
+  const seen = new Set();
+  for (const sha of objects) {
+    if (seen.has(sha)) continue;
+    seen.add(sha);
+    const type = execFileSync('git', ['cat-file', '-t', sha], { encoding: 'utf8' }).trim();
+    if (type !== 'blob' && type !== 'commit' && type !== 'tag') continue;
+    const content = execFileSync('git', ['cat-file', type, sha], { maxBuffer: 1024 * 1024 * 64 });
+    check('object ' + sha, content);
+  }
+  process.stdout.write('SCAN_OK ' + seen.size + ' objects\n');
+}
+
+if (mode === 'extract') {
+  if (!process.argv[3]) fail('usage: scrub.cjs extract <cli.test.cjs>');
+  extract(process.argv[3]);
+} else if (mode === 'tree') {
+  scrubTree(process.cwd(), load());
+} else if (mode === 'msg') {
+  scrubMessage();
+} else if (mode === 'scan') {
+  scan();
+} else {
+  fail('usage: scrub.cjs extract|tree|msg|scan');
+}
+NODE
+node "$SCRUB_DIR/scrub.cjs" extract "$PWD/guide/skills/slides/scripts/cli.test.cjs"
+export SCRUB_HELPER="$SCRUB_DIR/scrub.cjs"
 ```
-Ожидание: рабочее дерево чистое, `git ls-files topics .opencode` пуст, бэкап `.git` лежит вне репозитория.
+Ожидание: рабочее дерево чистое, `git ls-files topics .opencode` пуст, бэкап `.git` и helper с `pattern.json` лежат вне репозитория; helper извлёк ровно 3 закодированных идентификатора из `CONFIDENTIAL_TOPIC_PATTERN` (plaintext-литералов в helper нет).
 
 - [ ] **Step 2: Переписать историю**
 
 ```bash
+SCRUB_DIR="$(dirname "$PWD")/guide-git-backups/scrub-2026-12-26"
+export SCRUB_HELPER="$SCRUB_DIR/scrub.cjs"
 FILTER_BRANCH_SQUELCH_WARNING=1 git filter-branch -f \
-  --index-filter 'git rm -r --cached --ignore-unmatch topics .opencode' \
+  --tree-filter 'rm -rf topics .opencode docs/concept.md docs/data-sources.md docs/decision-log.md docs/opus-analysis.md docs/roadmap.md docs/segment-comparison.md docs/status.md intro.md manual_docs/how-to/start-new-topic.md manual_docs/how-to/topic-workspace.md; node "$SCRUB_HELPER" tree' \
+  --msg-filter 'node "$SCRUB_HELPER" msg' \
   --prune-empty -- --all
 ```
+`--tree-filter` удаляет из каждого коммита `topics/`, `.opencode/` и исторические пути конфиденциальной темы (`docs/concept.md`, `docs/data-sources.md`, `docs/decision-log.md`, `docs/opus-analysis.md`, `docs/roadmap.md`, `docs/segment-comparison.md`, `docs/status.md`, `intro.md`, `manual_docs/how-to/start-new-topic.md`, `manual_docs/how-to/topic-workspace.md`) и прогоняет helper по файлам дерева (замена трёх идентификаторов темы на `zapusk-knizhnogo-kluba` / «книжный клуб», в том числе в старых ревизиях `cli.test.cjs`); `--msg-filter` чистит сообщения и нейтрализует англоязычное упоминание старой темы в субъекте `b378573` (`docs(topics): move .* materials into topic workspace` → `docs(topics): move topic materials into topic workspace`). `--prune-empty` удаляет опустевшие после чистки коммиты (сам `b378573` только переносил конфиденциальные файлы, поэтому после удаления путей может быть удалён как опустевший — это ожидаемо; старый субъект в любом случае отсутствует). Внешние зависимости (например, `git-filter-repo`) не требуются.
+
 Затем очистка:
 ```bash
 git for-each-ref --format='%(refname)' refs/original | while IFS= read -r ref; do git update-ref -d "$ref"; done
@@ -438,11 +574,21 @@ git gc --prune=now
 - [ ] **Step 3: Проверить результат**
 
 ```bash
-git log --all --name-only --pretty=format: | grep -E '^(topics|\.opencode)/' && echo FAIL || echo OK
-git rev-list --all --objects | grep -E ' (topics|\.opencode)/' && echo FAIL || echo OK
+# path-проверки: topics/.opencode и исторические пути темы отсутствуют везде
+git log --all --name-only --pretty=format: | grep -E '^(topics|\.opencode)/|^(docs/(concept|data-sources|decision-log|opus-analysis|roadmap|segment-comparison|status)\.md|intro\.md|manual_docs/how-to/(start-new-topic|topic-workspace)\.md)$' && echo FAIL || echo OK
+git rev-list --all --objects | grep -E ' (topics|\.opencode)/| (docs/(concept|data-sources|decision-log|opus-analysis|roadmap|segment-comparison|status)\.md|intro\.md|manual_docs/how-to/(start-new-topic|topic-workspace)\.md)$' && echo FAIL || echo OK
+# content-проверки: ни одного идентификатора темы в сообщениях/диффах/объектах
+node "$SCRUB_HELPER" scan
+# субъект b378573 нейтрализован: либо сохранился нейтральный субъект, либо коммит удалён --prune-empty как опустевший
+if git log --all --format=%s | grep -q '^docs(topics): move '; then
+  git log --all --format=%s | grep -E '^docs\(topics\): move .* materials into topic workspace$' | grep -Fxv 'docs(topics): move topic materials into topic workspace' && echo FAIL || echo OK
+  git log --all --format=%s | grep -Fx 'docs(topics): move topic materials into topic workspace' >/dev/null && echo SUBJECT_OK || echo FAIL
+else
+  echo 'SUBJECT_PRUNED_EMPTY (b378573 удалён --prune-empty как опустевший)'
+fi
 git ls-files topics .opencode     # пусто
 git status --porcelain            # пусто
 test -f .opencode/opencode.json && test -d topics && echo LOCAL_KEPT
 git fsck --unreachable
 ```
-Expected: OK/OK; `LOCAL_KEPT`; `git status` чистый; `git fsck` не показывает unreachable-объектов с конфиденциальными путями; тесты зелёные: `cd guide/skills/slides && node --test`.
+Expected: `OK/OK` (path-проверки); `SCAN_OK` от helper без `FOUND`; субъект-проверка даёт `OK` и `SUBJECT_OK` либо `SUBJECT_PRUNED_EMPTY` (если `b378573` удалён `--prune-empty` как опустевший), без `FAIL`; `LOCAL_KEPT`; `git status` чистый; `git fsck` не показывает unreachable-объектов с конфиденциальными путями; тесты зелёные: `cd guide/skills/slides && node --test`.

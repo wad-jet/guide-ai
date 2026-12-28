@@ -1450,7 +1450,7 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
     };
     walk(dir);
   }
-  publicFiles.push('README.md', 'README.ru.md');
+  publicFiles.push('README.md', 'README.ru.md', 'docs/project-context.md', 'LICENSE');
   for (const rel of publicFiles) {
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     assert.equal(CONFIDENTIAL_TOPIC_PATTERN.test(text), false, `${rel} mentions confidential topic`);

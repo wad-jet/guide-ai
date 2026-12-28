@@ -262,6 +262,24 @@ test('global install validates env', () => {
   assert.equal(fs.existsSync(path.join(tmp, 'relative')), false);
 });
 
+test('install fails clearly when guide/skills/slides is missing', () => {
+  const repo = makeTmp();
+  fs.mkdirSync(path.join(repo, 'guide'), { recursive: true });
+  const script = path.join(repo, 'guide-install.sh');
+  fs.copyFileSync(INSTALL, script);
+  fs.chmodSync(script, 0o755);
+  const caller = makeTmp();
+  const res = spawnSync('bash', [script], {
+    encoding: 'utf8',
+    cwd: caller,
+    env: makeEnv({ HOME: path.join(caller, 'home'), XDG_CONFIG_HOME: path.join(caller, 'xdg') }),
+  });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /guide\/skills\/slides directory not found/);
+  assert.equal(res.stderr.includes('unbound variable'), false);
+  assert.equal(fs.existsSync(path.join(caller, '.opencode')), false);
+});
+
 test('existing opencode.json and foreign files are never overwritten/deleted', () => {
   const tmp = makeTmp();
   const home = path.join(tmp, 'home');
@@ -395,6 +413,35 @@ test('update local target is caller cwd, pull happens in repo dir', () => {
     false,
     'must not install into repo dir when cwd differs',
   );
+});
+
+test('update pulls in a git worktree where .git is a file', () => {
+  const fx = makeGitFixture();
+  const wt = path.join(fx.base, 'wt');
+  fx.git(['worktree', 'add', '-q', '-b', 'wt-branch', wt, 'HEAD'], fx.clone);
+  fx.git(['branch', '--set-upstream-to', `origin/${fx.branch}`, 'wt-branch'], wt);
+  assert.equal(
+    fs.statSync(path.join(wt, '.git')).isFile(),
+    true,
+    '.git should be a file in a linked worktree',
+  );
+  const before = fx.git(['rev-parse', 'HEAD'], wt).stdout.trim();
+  const caller = makeTmp();
+  const env = makeEnv({
+    HOME: path.join(caller, 'home'),
+    XDG_CONFIG_HOME: path.join(caller, 'xdg'),
+  });
+  const res = runUpdate([], {
+    script: path.join(wt, 'guide-update.sh'),
+    cwd: caller,
+    env,
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  assert.equal(res.stderr.includes('unbound variable'), false);
+  const after = fx.git(['rev-parse', 'HEAD'], wt).stdout.trim();
+  assert.notEqual(after, before, 'worktree HEAD should advance after pull');
+  const installed = fs.readFileSync(path.join(caller, '.opencode/agents/guide.md'), 'utf8');
+  assert.ok(installed.includes(fx.marker), 'installed guide.md should contain pulled marker');
 });
 
 test('update refuses dirty worktree and leaves install unchanged', () => {

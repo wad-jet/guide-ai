@@ -112,6 +112,11 @@ for src in "$SOURCE_DIR"/commands/*.md; do
   render_md "$src" "$target/commands/$(basename "$src")"
 done
 
+if [ ! -d "$SOURCE_DIR/skills/slides" ]; then
+  echo "guide-install.sh: guide/skills/slides directory not found" >&2
+  exit 1
+fi
+
 while IFS= read -r src; do
   if [ -z "$src" ]; then
     continue
