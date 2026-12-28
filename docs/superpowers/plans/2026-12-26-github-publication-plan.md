@@ -301,7 +301,7 @@ git commit -m "feat: add guide-update.sh and Bash 3.2 contract for root scripts"
 
 - [ ] **Step 1: Добавить падающие статические контракты в `cli.test.cjs`**
 
-Константу `CONFIDENTIAL_TOPIC_PATTERN` определить в `cli.test.cjs` из фрагментов slug и `String.fromCharCode(...)` для русских названий — без plaintext-литералов в опубликованном исходнике. Публичные файлы включают также `guide/**/*.md`.
+Константу `CONFIDENTIAL_TOPIC_PATTERN` определить в `cli.test.cjs`: весь slug и оба русских названия кодировать через `String.fromCharCode(...)`, без plaintext-литералов в опубликованном исходнике. Публичные файлы включают также `guide/**/*.md`.
 
 ```js
 test('static: publication docs, license, gitignore and privacy contract', () => {
@@ -337,7 +337,7 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
   publicFiles.push('README.md', 'README.ru.md');
   for (const rel of publicFiles) {
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    // CONFIDENTIAL_TOPIC_PATTERN определён выше из фрагментов (без plaintext)
+    // CONFIDENTIAL_TOPIC_PATTERN определён выше из char-кодов (без plaintext)
     assert.equal(CONFIDENTIAL_TOPIC_PATTERN.test(text), false, `${rel} mentions confidential topic`);
   }
 });

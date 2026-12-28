@@ -15,11 +15,15 @@ const START_SH = path.join(SCRIPTS_DIR, 'start.sh');
 const STOP_SH = path.join(SCRIPTS_DIR, 'stop.sh');
 const SERVER_CJS = path.join(SCRIPTS_DIR, 'server.cjs');
 
-// Confidential topic guard built from fragments so no plaintext identifiers
+// Confidential topic guard encoded as char codes so no plaintext identifiers
 // live in the published source. Keep in sync with docs/superpowers plan snippet.
 const CONFIDENTIAL_TOPIC_PATTERN = new RegExp(
   [
-    ['zapusk', 'market' + 'plejsa', 'hendmejda'].join('-'),
+    String.fromCharCode(
+      0x7a, 0x61, 0x70, 0x75, 0x73, 0x6b, 0x2d,
+      0x6d, 0x61, 0x72, 0x6b, 0x65, 0x74, 0x70, 0x6c, 0x65, 0x6a, 0x73, 0x61, 0x2d,
+      0x68, 0x65, 0x6e, 0x64, 0x6d, 0x65, 0x6a, 0x64, 0x61
+    ),
     String.fromCharCode(0x43c, 0x430, 0x440, 0x43a, 0x435, 0x442, 0x43f, 0x43b, 0x435, 0x439, 0x441),
     String.fromCharCode(0x445, 0x435, 0x43d, 0x434, 0x43c, 0x435, 0x439, 0x434),
   ].join('|'),
