@@ -301,6 +301,8 @@ git commit -m "feat: add guide-update.sh and Bash 3.2 contract for root scripts"
 
 - [ ] **Step 1: Добавить падающие статические контракты в `cli.test.cjs`**
 
+Константу `CONFIDENTIAL_TOPIC_PATTERN` определить в `cli.test.cjs` из фрагментов slug и `String.fromCharCode(...)` для русских названий — без plaintext-литералов в опубликованном исходнике. Публичные файлы включают также `guide/**/*.md`.
+
 ```js
 test('static: publication docs, license, gitignore and privacy contract', () => {
   const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
@@ -318,10 +320,11 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
   assert.match(license, /Oleg Demidov/);
   const ignoreLines = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8').split('\n').map((l) => l.trim());
   assert.equal(ignoreLines.includes('/.opencode/opencode.json'), false, 'duplicate opencode.json ignore removed');
-  assert.ok(ignoreLines.includes('/.opencode/'));
-  assert.ok(ignoreLines.includes('/topics/'));
+  for (const requiredIgnore of ['/.maestro/', '/.slides/', '/.opencode/', '/topics/', '/TODO.md']) {
+    assert.ok(ignoreLines.includes(requiredIgnore), `.gitignore should keep ${requiredIgnore}`);
+  }
   const publicFiles = [];
-  for (const dir of ['docs/superpowers', 'manual_docs', 'regression']) {
+  for (const dir of ['docs/superpowers', 'manual_docs', 'regression', 'guide']) {
     const walk = (d) => {
       for (const e of fs.readdirSync(path.join(ROOT, d), { withFileTypes: true })) {
         const rel = path.join(d, e.name);
@@ -334,7 +337,7 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
   publicFiles.push('README.md', 'README.ru.md');
   for (const rel of publicFiles) {
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    // regex из брифа запрещает slug и русские названия конфиденциальной темы
+    // CONFIDENTIAL_TOPIC_PATTERN определён выше из фрагментов (без plaintext)
     assert.equal(CONFIDENTIAL_TOPIC_PATTERN.test(text), false, `${rel} mentions confidential topic`);
   }
 });

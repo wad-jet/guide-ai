@@ -15,6 +15,17 @@ const START_SH = path.join(SCRIPTS_DIR, 'start.sh');
 const STOP_SH = path.join(SCRIPTS_DIR, 'stop.sh');
 const SERVER_CJS = path.join(SCRIPTS_DIR, 'server.cjs');
 
+// Confidential topic guard built from fragments so no plaintext identifiers
+// live in the published source. Keep in sync with docs/superpowers plan snippet.
+const CONFIDENTIAL_TOPIC_PATTERN = new RegExp(
+  [
+    ['zapusk', 'market' + 'plejsa', 'hendmejda'].join('-'),
+    String.fromCharCode(0x43c, 0x430, 0x440, 0x43a, 0x435, 0x442, 0x43f, 0x43b, 0x435, 0x439, 0x441),
+    String.fromCharCode(0x445, 0x435, 0x43d, 0x434, 0x43c, 0x435, 0x439, 0x434),
+  ].join('|'),
+  'i'
+);
+
 const tempDirs = [];
 
 function makeTmp() {
@@ -1421,10 +1432,11 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
   assert.match(license, /Oleg Demidov/);
   const ignoreLines = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8').split('\n').map((l) => l.trim());
   assert.equal(ignoreLines.includes('/.opencode/opencode.json'), false, 'duplicate opencode.json ignore removed');
-  assert.ok(ignoreLines.includes('/.opencode/'));
-  assert.ok(ignoreLines.includes('/topics/'));
+  for (const requiredIgnore of ['/.maestro/', '/.slides/', '/.opencode/', '/topics/', '/TODO.md']) {
+    assert.ok(ignoreLines.includes(requiredIgnore), `.gitignore should keep ${requiredIgnore}`);
+  }
   const publicFiles = [];
-  for (const dir of ['docs/superpowers', 'manual_docs', 'regression']) {
+  for (const dir of ['docs/superpowers', 'manual_docs', 'regression', 'guide']) {
     const walk = (d) => {
       for (const e of fs.readdirSync(path.join(ROOT, d), { withFileTypes: true })) {
         const rel = path.join(d, e.name);
@@ -1437,6 +1449,6 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
   publicFiles.push('README.md', 'README.ru.md');
   for (const rel of publicFiles) {
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.equal(/zapusk-knizhnogo-kluba|книжный клуб|книжный клуб/i.test(text), false, `${rel} mentions confidential topic`);
+    assert.equal(CONFIDENTIAL_TOPIC_PATTERN.test(text), false, `${rel} mentions confidential topic`);
   }
 });

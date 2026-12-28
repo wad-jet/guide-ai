@@ -28,15 +28,23 @@ Guide adds a visual discussion flow on top of OpenCode:
    cd <repository-directory>
    ```
 
-2. Install Guide either globally or into the current project:
+2. Install Guide globally or locally.
+
+   From the cloned repository, install globally:
 
    ```bash
    # Global install into ${XDG_CONFIG_HOME:-$HOME/.config}/opencode
    ./guide-install.sh --global
-
-   # Or local install into $PWD/.opencode (run from your project root)
-   ./guide-install.sh
    ```
+
+   For a local install, the target is always `$PWD/.opencode` of the directory where you run the command. To install into your own project, run the script from your project root using the path to the cloned repository:
+
+   ```bash
+   cd /path/to/your/project
+   /path/to/guide-repo/guide-install.sh
+   ```
+
+   (Running `./guide-install.sh` inside the cloned repository installs into that repository's `.opencode`.)
 
    The installer renders `{{OPENCODE_DIR}}` in agents, commands and `SKILL.md` to the actual install directory. It never overwrites an existing `opencode.json`.
 
