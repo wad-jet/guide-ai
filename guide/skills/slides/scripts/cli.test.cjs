@@ -1436,9 +1436,22 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
       'https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz',
       'https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-install.sh',
       'https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-update.sh',
+      '/path/to/guide-ai-main/guide-install.sh',
+      '/path/to/guide-ai-main/guide-update.sh --no-pull',
+      'chmod +x guide-install.sh guide-update.sh',
+      'cd guide-ai-main\n./guide-update.sh --global --no-pull',
     ]) {
       assert.ok(text.includes(token), `${name} should include ${token}`);
     }
+    assert.equal(
+      text.includes('cd guide-ai-main\n./guide-update.sh --no-pull'),
+      false,
+      `${name} must not run curl update without --global from the archive`,
+    );
+  }
+  const manualIndex = fs.readFileSync(path.join(ROOT, 'manual_docs/index.md'), 'utf8');
+  for (const token of ['guide-ai-main', '/path/to/guide-ai-main/guide-install.sh', './guide-install.sh --global']) {
+    assert.ok(manualIndex.includes(token), `manual_docs/index.md should include ${token}`);
   }
   assert.ok(readme.includes('README.ru.md'), 'README.md links README.ru.md');
   assert.ok(readmeRu.includes('README.md'), 'README.ru.md links README.md');

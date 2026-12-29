@@ -6,7 +6,7 @@ Guide ставится из этого репозитория:
 
 - глобально: `./guide-install.sh --global` (в `${XDG_CONFIG_HOME:-$HOME/.config}/opencode`);
 - локально в проект: `./guide-install.sh` (в `$PWD/.opencode`);
-- без git через curl-архив: скачайте `https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz`, распакуйте и выполните `./guide-install.sh` из распакованного каталога `guide-ai-main`.
+- без git через curl-архив: скачайте `https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz`, распакуйте; глобально — `./guide-install.sh --global` из `guide-ai-main`, локально — `/path/to/guide-ai-main/guide-install.sh` из корня проекта (в `$PWD/.opencode`).
 
 После установки выполните `opencode reload` (или перезапустите OpenCode), а затем запустите сервер слайдов: локально `bash .opencode/skills/slides/scripts/start.sh`, глобально `bash "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/slides/scripts/start.sh"`. Обновление — `./guide-update.sh --global` или `./guide-update.sh` (флаг `--no-pull` переустанавливает без `git pull`). Подробности: [README на русском](../README.ru.md) и [README in English](../README.md).
 

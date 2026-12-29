@@ -78,16 +78,17 @@ cd guide-ai-main
 ./guide-install.sh --global
 ```
 
-Для локальной установки запустите `./guide-install.sh` из корня своего проекта, как описано выше.
+Для локальной установки запустите `/path/to/guide-ai-main/guide-install.sh` из корня своего проекта, как описано выше (файлы встанут в `$PWD/.opencode`).
 
 Сами скрипты тоже можно скачать через curl:
 
 ```bash
 curl -fsSL -O https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-install.sh
 curl -fsSL -O https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-update.sh
+chmod +x guide-install.sh guide-update.sh
 ```
 
-Скриптам рядом нужен каталог `guide/`, поэтому для установки без git используется архив. `guide-update.sh` выполняет `git pull`, значит для обновления нужен git-клон (или свежий архив с `--no-pull`).
+Скриптам рядом нужен каталог `guide/`, поэтому для установки без git используется архив. `guide-update.sh` выполняет `git pull --ff-only`, если его каталог — git work tree; в не-git каталоге он пропускает pull с предупреждением и переустанавливает файлы. Для обновления существующего клона используется этот git-клон; для установки или обновления без git — свежий архив с `--no-pull`.
 
 Где лежат установленные файлы (`<opencode-dir>` — это `.opencode` при локальной установке или `${XDG_CONFIG_HOME:-$HOME/.config}/opencode` при глобальной):
 
@@ -122,14 +123,21 @@ curl -fsSL -O https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-upda
 ```bash
 curl -fsSL https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz | tar -xz
 cd guide-ai-main
-./guide-update.sh --no-pull
+./guide-update.sh --global --no-pull
+```
+
+Для локальной установки в свой проект запустите распакованный скрипт из корня проекта:
+
+```bash
+cd /path/to/your/project
+/path/to/guide-ai-main/guide-update.sh --no-pull
 ```
 
 Чтобы скачать только обновлённые скрипты, используйте raw-URL из раздела «Быстрый старт» выше.
 
 Примечания:
 
-- `guide-update.sh` выполняет `git pull --ff-only` в каталоге репозитория (если не передан `--no-pull`) и отказывается обновляться из грязного рабочего дерева.
+- `guide-update.sh` выполняет `git pull --ff-only` в каталоге репозитория, если это git work tree (и не передан `--no-pull`), в не-git каталоге пропускает pull с предупреждением и переустанавливает файлы, а из грязного рабочего дерева обновляться отказывается.
 - Устаревшие файлы предыдущих версий в целевом каталоге автоматически не удаляются; удалите их вручную, если нужна чистая установка.
 - `/guide-models`, запущенная из неустановленного дерева исходников `guide/`, возвращает `CONFIG_NOT_FOUND`; запускайте её из установленной копии (или укажите конфиг явно через CLI).
 

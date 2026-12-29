@@ -78,16 +78,17 @@ cd guide-ai-main
 ./guide-install.sh --global
 ```
 
-For a local install, run `./guide-install.sh` from your project root as described above.
+For a local install, run `/path/to/guide-ai-main/guide-install.sh` from your project root as described above (it installs into `$PWD/.opencode`).
 
 You can also download the scripts themselves:
 
 ```bash
 curl -fsSL -O https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-install.sh
 curl -fsSL -O https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-update.sh
+chmod +x guide-install.sh guide-update.sh
 ```
 
-The scripts need the `guide/` directory next to them, so a git-less install uses the archive. `guide-update.sh` runs `git pull`, so updating requires a git clone (or a fresh archive with `--no-pull`).
+The scripts need the `guide/` directory next to them, so a git-less install uses the archive. `guide-update.sh` runs `git pull --ff-only` when its directory is a git work tree; in a non-git directory it skips the pull with a warning and reinstalls. Updating an existing checkout uses that git clone; installing or updating without git uses a fresh archive with `--no-pull`.
 
 Where the files are installed (`<opencode-dir>` is `.opencode` for a local install or `${XDG_CONFIG_HOME:-$HOME/.config}/opencode` for a global one):
 
@@ -122,14 +123,21 @@ Update without git using curl (fresh archive and `--no-pull`):
 ```bash
 curl -fsSL https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz | tar -xz
 cd guide-ai-main
-./guide-update.sh --no-pull
+./guide-update.sh --global --no-pull
+```
+
+For a local install into your project, run the unpacked script from the project root:
+
+```bash
+cd /path/to/your/project
+/path/to/guide-ai-main/guide-update.sh --no-pull
 ```
 
 To download only the updated scripts, use the raw URLs from the Quick start section above.
 
 Notes:
 
-- `guide-update.sh` runs `git pull --ff-only` in the repository directory (unless `--no-pull` is passed) and refuses to update from a dirty working tree.
+- `guide-update.sh` runs `git pull --ff-only` in the repository directory when it is a git work tree (unless `--no-pull` is passed), skips the pull with a warning in a non-git directory, and refuses to update from a dirty working tree.
 - Obsolete files from previous versions in the target directory are not removed automatically; delete them manually if you need a clean install.
 - `/guide-models` started from the uninstalled `guide/` source tree returns `CONFIG_NOT_FOUND`; run it from an installed copy (or pass an explicit config with the CLI).
 
