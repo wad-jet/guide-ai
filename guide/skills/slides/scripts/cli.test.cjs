@@ -1425,7 +1425,18 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
   const readmeRu = fs.readFileSync(path.join(ROOT, 'README.ru.md'), 'utf8');
   const license = fs.readFileSync(path.join(ROOT, 'LICENSE'), 'utf8');
   for (const [name, text] of [['README.md', readme], ['README.ru.md', readmeRu]]) {
-    for (const token of ['guide-install.sh', 'guide-update.sh', '--global', '--no-pull', 'opencode reload', 'manual_docs/index.md']) {
+    for (const token of [
+      'guide-install.sh',
+      'guide-update.sh',
+      '--global',
+      '--no-pull',
+      'opencode reload',
+      'manual_docs/index.md',
+      'curl',
+      'https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz',
+      'https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-install.sh',
+      'https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-update.sh',
+    ]) {
       assert.ok(text.includes(token), `${name} should include ${token}`);
     }
   }

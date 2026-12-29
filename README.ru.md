@@ -68,6 +68,27 @@ Guide добавляет наглядный сценарий обсуждени�
 
    Команда печатает JSON с `url` сервера колод, `slides_dir`, `port` и `pid`. Повторный запуск переиспользует уже работающий сервер.
 
+### Или установка без git через curl
+
+Скачайте архив репозитория, распакуйте его и запустите установщик из распакованного каталога `guide-ai-main`:
+
+```bash
+curl -fsSL https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz | tar -xz
+cd guide-ai-main
+./guide-install.sh --global
+```
+
+Для локальной установки запустите `./guide-install.sh` из корня своего проекта, как описано выше.
+
+Сами скрипты тоже можно скачать через curl:
+
+```bash
+curl -fsSL -O https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-install.sh
+curl -fsSL -O https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-update.sh
+```
+
+Скриптам рядом нужен каталог `guide/`, поэтому для установки без git используется архив. `guide-update.sh` выполняет `git pull`, значит для обновления нужен git-клон (или свежий архив с `--no-pull`).
+
 Где лежат установленные файлы (`<opencode-dir>` — это `.opencode` при локальной установке или `${XDG_CONFIG_HOME:-$HOME/.config}/opencode` при глобальной):
 
 - агент: `<opencode-dir>/agents/guide.md`
@@ -95,6 +116,16 @@ Guide добавляет наглядный сценарий обсуждени�
 # Переустановка без git pull --ff-only
 ./guide-update.sh --global --no-pull
 ```
+
+Обновление без git через curl (свежий архив и `--no-pull`):
+
+```bash
+curl -fsSL https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz | tar -xz
+cd guide-ai-main
+./guide-update.sh --no-pull
+```
+
+Чтобы скачать только обновлённые скрипты, используйте raw-URL из раздела «Быстрый старт» выше.
 
 Примечания:
 

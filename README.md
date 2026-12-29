@@ -68,6 +68,27 @@ Guide adds a visual discussion flow on top of OpenCode:
 
    The command prints JSON with the deck server `url`, `slides_dir`, `port` and `pid`. Repeat runs reuse a running server.
 
+### Or install without git using curl
+
+Download the repository archive, unpack it and run the installer from the unpacked `guide-ai-main` directory:
+
+```bash
+curl -fsSL https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz | tar -xz
+cd guide-ai-main
+./guide-install.sh --global
+```
+
+For a local install, run `./guide-install.sh` from your project root as described above.
+
+You can also download the scripts themselves:
+
+```bash
+curl -fsSL -O https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-install.sh
+curl -fsSL -O https://raw.githubusercontent.com/wad-jet/guide-ai/main/guide-update.sh
+```
+
+The scripts need the `guide/` directory next to them, so a git-less install uses the archive. `guide-update.sh` runs `git pull`, so updating requires a git clone (or a fresh archive with `--no-pull`).
+
 Where the files are installed (`<opencode-dir>` is `.opencode` for a local install or `${XDG_CONFIG_HOME:-$HOME/.config}/opencode` for a global one):
 
 - agent: `<opencode-dir>/agents/guide.md`
@@ -95,6 +116,16 @@ Update the checkout and reinstall from it:
 # Reinstall without running git pull --ff-only
 ./guide-update.sh --global --no-pull
 ```
+
+Update without git using curl (fresh archive and `--no-pull`):
+
+```bash
+curl -fsSL https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz | tar -xz
+cd guide-ai-main
+./guide-update.sh --no-pull
+```
+
+To download only the updated scripts, use the raw URLs from the Quick start section above.
 
 Notes:
 
