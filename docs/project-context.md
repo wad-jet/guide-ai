@@ -18,8 +18,11 @@ Guide — локальный инструмент для наглядных об
   (`guide/skills/slides/`); `.opencode/` — локальная установка/конфиги,
   публичный источник — `guide/`;
 - локальный HTTP-сервер слайдов (`guide/skills/slides/scripts/server.cjs`,
-  `sessions.cjs`, `qa.cjs`, `migrate-decks.cjs`, `start.sh`, `stop.sh`);
-- шаблон страницы колоды с панелью «Чат» (`template.html`);
+  `sessions.cjs`, `qa.cjs`, `pptx.cjs`, `export-pptx.cjs`,
+  `migrate-decks.cjs`, `start.sh`, `stop.sh`);
+- шаблон страницы колоды с панелью «Чат» и кнопкой «Экспорт в PowerPoint»
+  (`template.html`: `.pptx` через ИИ-переработку плана и fallback на
+  черновой план);
 - пользовательскую документацию (`manual_docs/`); обсуждения живут в
   сессиях OpenCode, колоды — в `.slides/` соответствующих проектов.
 
@@ -86,6 +89,14 @@ Guide — локальный инструмент для наглядных об
     (тело `{}`) → `opencode run --session <session_id> --format json
     --auto <промпт>` (без `--agent`) пишет колоду по накопленному контексту
     сессии; невалидный результат удаляется, успех — `200 {ok, session_id}`.
+  - Экспорт в PowerPoint: браузер → `POST /api/sessions/<session_id>/pptx`
+    (тело `{}`) → `opencode run --session <session_id> --format json --auto
+    <промпт>` (без `--agent`, субагент `slide-pptx` опционален) →
+    `pptx.cjs` строит черновой план, ИИ перерабатывает `.pptx.plan.json`,
+    сервер проверяет план (`validatePlan` + `planPreservesDraft`) и всегда
+    сам пересобирает `.pptx` (`buildPptx` → `validatePptx` →
+    `writePptxAtomic`); при сбое ИИ/плана — fallback на черновой план;
+    скачивание — `GET /api/sessions/<session_id>/pptx`.
   - Субагенты Guide: Guide пишет черновик колоды → `slide-charts`/
     `slide-images` возвращают фрагменты inline `<svg>` (при необходимости) →
     `slide-designer` правит файл колоды сам (после любого изменения слайдов) →
@@ -103,8 +114,15 @@ Guide — локальный инструмент для наглядных об
 
 - `guide/skills/slides/scripts/server.cjs` — HTTP-сервер: `/`,
   `/d/<session_id>`, `/events`, `/health`,
-  `/api/sessions/<session_id>/state|questions|tasks/<id>/cancel|undo-slide|slides`,
+  `/api/sessions/<session_id>/state|questions|tasks/<id>/cancel|undo-slide|slides|pptx`,
   SSE и watcher колод.
+- `guide/skills/slides/scripts/pptx.cjs` — экспорт колоды в `.pptx`:
+  `deckHtmlToPlan`, `validatePlan`, `planPreservesDraft`, собственный
+  ZIP-writer/reader и OOXML-пакет, `buildPptx`, `validatePptx`,
+  `writePptxAtomic` (без внешних зависимостей).
+- `guide/skills/slides/scripts/export-pptx.cjs` — CLI
+  `plan --deck --out` / `build --plan --out` / `check --file` (JSON в
+  stdout, коды ошибок в stderr, атомарная запись).
 - `guide/skills/slides/scripts/sessions.cjs` — модель проектов/сессий
   OpenCode: разбор `/api/project` и страниц `/api/session`, дерево главной
   страницы, путь колоды `deckPath`.
@@ -123,8 +141,9 @@ Guide — локальный инструмент для наглядных об
 - `guide/skills/slides/scripts/guide-test-agents.cjs` — CLI проверки
   субагентов Guide (`prep`/`check-designer`/`check-svg --stdin`/`cleanup`),
   временный каталог `.slides/.server/guide-test-agents/`.
-- `guide/skills/slides/scripts/template.html` — шаблон страницы колоды и
-  панели «Чат» (CSS для inline `<svg>`).
+- `guide/skills/slides/scripts/template.html` — шаблон страницы колоды,
+  панели «Чат» и кнопки «Экспорт в PowerPoint» со статусом (CSS для
+  inline `<svg>`).
 - `guide/skills/slides/scripts/start.sh`, `stop.sh` — запуск/остановка
   сервера.
 - `guide/agents/guide.md`, `guide/commands/guide-models.md`,
@@ -134,6 +153,9 @@ Guide — локальный инструмент для наглядных об
 - `guide/agents/slide-designer.md`, `slide-charts.md`, `slide-images.md` —
   субагенты Guide: финальное оформление (правит `.slides/**`), графики и
   схемы, векторные иллюстрации (возвращают фрагмент `<svg>…</svg>`).
+- `guide/agents/slide-pptx.md` — служебный субагент экспорта в PowerPoint:
+  модель сессии, права только `.slides/**`, правит только файл плана, не
+  входит в `/guide-models` и `/guide-test-agents`.
 - `guide/opencode.example.json` — пример локальной конфигурации с
   `agents.<id>.model` для трёх субагентов; сам `.opencode/opencode.json` вне
   git (в `.gitignore`).
@@ -203,8 +225,11 @@ Guide — локальный инструмент для наглядных об
 - Unit/интеграция: `node --test` в `guide/skills/slides` (`server.test.cjs`,
   `sessions.test.cjs`, `migrate-decks.test.cjs`, `qa.test.cjs`, `cli.test.cjs`,
   `install.test.cjs`, `guide-models.test.cjs`, `guide-test-agents.test.cjs`,
-  `validate-deck.test.cjs`), fake-opencode CLI, временные каталоги, `--port 0`,
-  управляемые задержки через control-файлы.
+  `validate-deck.test.cjs`, `pptx.test.cjs`, `export-pptx.test.cjs`),
+  fake-opencode CLI (включая экспортные режимы в `server.test.cjs`),
+  временные каталоги, `--port 0`, управляемые задержки через control-файлы;
+  статические контракты `cli.test.cjs` покрывают `slide-pptx`, `SKILL.md` и
+  `manual_docs/`.
 - E2E: ручная проверка в браузере на локальном сервере с реальными сессиями
   OpenCode — `[Manual]`.
 - Среды: локальная машина; БД и fixtures отсутствуют.
@@ -218,7 +243,10 @@ Guide — локальный инструмент для наглядных об
 - Окружения: только локальное; Docker, CI и миграций нет.
 - Переменные окружения: `SLIDES_QA_OPENCODE_BIN` (путь к OpenCode CLI),
   таймауты/интервалы для тестов и настроек сервера
-  (`SLIDES_QA_*`, `SLIDES_GENERATE_TIMEOUT_MS`).
+  (`SLIDES_QA_*`, `SLIDES_GENERATE_TIMEOUT_MS`), экспорт в PowerPoint:
+  `SLIDES_EXPORT_TIMEOUT_MS` (таймаут экспорта, default 180000) и
+  `SLIDES_EXPORT_ACTIVE_RELEASE_WAIT_MS` (ожидание снятия active-map после
+  kill, default и максимум 2000).
 
 ## 12. Безопасность
 
@@ -232,6 +260,14 @@ Guide — локальный инструмент для наглядных об
   `<script>`, `<style>`, `<foreignObject>`, `<image>`, `<a>`, `<use>`, `href`,
   `xmlns`, `class`, `style`, события `on*`, `javascript:`/`data:`/внешние URL,
   произвольные `url(...)` (только `url(#id)`), дублирующиеся `id`.
+- Экспорт в PowerPoint: план ИИ недоверенный — принимается только после
+  `validatePlan` и `planPreservesDraft`; итоговый `.pptx` всегда
+  пересобирается сервером и валидируется (`validatePptx`); OOXML без
+  ссылок/изображений/OLE/макросов, текст экранируется, управляющие символы
+  удаляются; скачивание — с валидированным id,
+  `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`,
+  `Cache-Control: no-store`; промпт и вывод OpenCode CLI не логируются,
+  логируется только безопасный код причины fallback.
 - Локальный `.opencode/opencode.json` не отслеживается git (`.gitignore`);
   `/guide-models` пишет модели только в локальную копию; скрипты моделей
   валидируют вход, пишут атомарно и не логируют содержимое конфига.
