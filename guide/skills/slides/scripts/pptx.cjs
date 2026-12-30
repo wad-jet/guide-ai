@@ -1,5 +1,8 @@
 'use strict';
 
+const zlib = require('node:zlib');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
 const { validateDeckHtml } = require('./qa.cjs');
 
 const MAX_PLAN_BYTES = 4 * 1024 * 1024;
@@ -7,6 +10,65 @@ const MAX_SLIDES = 1000;
 const MAX_BLOCKS = 30;
 const MAX_ITEMS = 50;
 const MAX_STRING = 16000;
+const MAX_PPTX_BYTES = 20 * 1024 * 1024;
+
+const NS_P = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+const NS_A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const NS_REL = 'http://schemas.openxmlformats.org/package/2006/relationships';
+const NS_CT = 'http://schemas.openxmlformats.org/package/2006/content-types';
+
+const REL_BASE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
+const CORE_REL = 'http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties';
+const REL_TYPES = {
+  officeDocument: `${REL_BASE}officeDocument`,
+  extendedProperties: `${REL_BASE}extended-properties`,
+  coreProperties: CORE_REL,
+  slide: `${REL_BASE}slide`,
+  slideMaster: `${REL_BASE}slideMaster`,
+  slideLayout: `${REL_BASE}slideLayout`,
+  notesMaster: `${REL_BASE}notesMaster`,
+  notesSlide: `${REL_BASE}notesSlide`,
+  theme: `${REL_BASE}theme`,
+  presProps: `${REL_BASE}presProps`,
+  viewProps: `${REL_BASE}viewProps`,
+  tableStyles: `${REL_BASE}tableStyles`,
+};
+const ALLOWED_REL_TYPES = new Set(Object.values(REL_TYPES));
+
+const CT_PREFIX = 'application/vnd.openxmlformats-officedocument';
+const CONTENT_TYPES = {
+  presentation: `${CT_PREFIX}.presentationml.presentation.main+xml`,
+  slideMaster: `${CT_PREFIX}.presentationml.slideMaster+xml`,
+  slideLayout: `${CT_PREFIX}.presentationml.slideLayout+xml`,
+  slide: `${CT_PREFIX}.presentationml.slide+xml`,
+  notesMaster: `${CT_PREFIX}.presentationml.notesMaster+xml`,
+  notesSlide: `${CT_PREFIX}.presentationml.notesSlide+xml`,
+  theme: `${CT_PREFIX}.theme+xml`,
+  presProps: `${CT_PREFIX}.presentationml.presProps+xml`,
+  viewProps: `${CT_PREFIX}.presentationml.viewProps+xml`,
+  tableStyles: `${CT_PREFIX}.presentationml.tableStyles+xml`,
+  core: 'application/vnd.openxmlformats-package.core-properties+xml',
+  app: `${CT_PREFIX}.extended-properties+xml`,
+};
+
+const SLIDE_W = 12192000;
+const SLIDE_H = 6858000;
+const MARGIN_X = 548640;
+const MARGIN_Y = 457200;
+const CONTENT_W = SLIDE_W - 2 * MARGIN_X;
+const GAP = 137160;
+const TEXT_INSET_X = 91440;
+const MIN_FONT_SZ = 1200;
+const EMU_PER_PT = 12700;
+const PALETTE = {
+  accent: '2563EB',
+  text: '111827',
+  muted: '6B7280',
+  card: 'F8FAFC',
+  border: 'E2E8F0',
+  white: 'FFFFFF',
+};
 
 const SLIDE_KINDS = new Set(['content', 'group-intro']);
 const BLOCK_TYPES = new Set([
@@ -897,9 +959,1638 @@ function planPreservesDraft(draftPlan, candidatePlan) {
   return { ok: true };
 }
 
+// ---------------------------------------------------------------------------
+// XML escaping and minimal scanner
+
+const XML_ILLEGAL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g;
+
+function sanitizeXmlString(value) {
+  return String(value).replace(XML_ILLEGAL_CHARS_RE, '');
+}
+
+function escapeXmlText(value) {
+  return sanitizeXmlString(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function escapeXmlAttr(value) {
+  return escapeXmlText(value);
+}
+
+function isValidXmlEntities(text) {
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== '&') {
+      i += 1;
+      continue;
+    }
+    const semi = text.indexOf(';', i + 1);
+    if (semi === -1) return false;
+    const body = text.slice(i + 1, semi);
+    if (/^(amp|lt|gt|quot|apos)$/.test(body)) {
+      i = semi + 1;
+      continue;
+    }
+    const numMatch = /^#(x[0-9A-Fa-f]+|[0-9]+)$/.exec(body);
+    if (!numMatch) return false;
+    const code = numMatch[1][0] === 'x' ? parseInt(numMatch[1].slice(1), 16) : parseInt(numMatch[1], 10);
+    if (!Number.isInteger(code) || code <= 0 || code > 0x10ffff) return false;
+    if (code >= 0xd800 && code <= 0xdfff) return false;
+    if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) return false;
+    i = semi + 1;
+  }
+  return true;
+}
+
+function decodeXmlEntities(text) {
+  return text.replace(/&(#x[0-9A-Fa-f]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (whole, body) => {
+    switch (body) {
+      case 'amp':
+        return '&';
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'quot':
+        return '"';
+      case 'apos':
+        return "'";
+      default: {
+        const code = body[1] === 'x' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          return whole;
+        }
+      }
+    }
+  });
+}
+
+function parseStartTagName(xml, start) {
+  const match = /^[A-Za-z_][A-Za-z0-9_.:-]*/.exec(xml.slice(start));
+  return match ? match[0] : null;
+}
+
+function parseXmlDocument(xml) {
+  if (typeof xml !== 'string' || xml.length < 10) return null;
+  if (!xml.startsWith('<?xml')) return null;
+  const declEnd = xml.indexOf('?>', 5);
+  if (declEnd === -1) return null;
+  const decl = xml.slice(5, declEnd);
+  if (!/\bversion\s*=\s*["']1\.[0-9]+["']/.test(decl)) return null;
+  let pos = declEnd + 2;
+  const len = xml.length;
+  const holder = { name: '#root', attrs: {}, children: [] };
+  const stack = [holder];
+  let rootCount = 0;
+
+  while (pos < len) {
+    if (xml[pos] === '<') {
+      if (xml.startsWith('<?', pos) || xml.startsWith('<!', pos)) return null;
+      if (xml.startsWith('</', pos)) {
+        const end = xml.indexOf('>', pos + 2);
+        if (end === -1) return null;
+        const name = xml.slice(pos + 2, end).trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_.:-]*$/.test(name)) return null;
+        if (stack.length === 1) return null;
+        const current = stack.pop();
+        if (current.name !== name) return null;
+        pos = end + 1;
+        continue;
+      }
+      pos += 1;
+      const name = parseStartTagName(xml, pos);
+      if (!name) return null;
+      pos += name.length;
+      const attrs = {};
+      let selfClosing = false;
+      let closed = false;
+      while (pos < len) {
+        const wsStart = pos;
+        while (pos < len && /\s/.test(xml[pos])) pos += 1;
+        if (xml[pos] === '>') {
+          closed = true;
+          pos += 1;
+          break;
+        }
+        if (xml.startsWith('/>', pos)) {
+          selfClosing = true;
+          closed = true;
+          pos += 2;
+          break;
+        }
+        if (pos === wsStart) return null;
+        const attrMatch = /^([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*/.exec(xml.slice(pos));
+        if (!attrMatch) return null;
+        const attrName = attrMatch[1];
+        pos += attrMatch[0].length;
+        const quote = xml[pos];
+        if (quote !== '"' && quote !== "'") return null;
+        pos += 1;
+        const valueEnd = xml.indexOf(quote, pos);
+        if (valueEnd === -1) return null;
+        const rawValue = xml.slice(pos, valueEnd);
+        if (rawValue.includes('<')) return null;
+        if (!isValidXmlEntities(rawValue)) return null;
+        if (Object.prototype.hasOwnProperty.call(attrs, attrName)) return null;
+        attrs[attrName] = decodeXmlEntities(rawValue);
+        pos = valueEnd + 1;
+      }
+      if (!closed) return null;
+      const parent = stack[stack.length - 1];
+      const node = { name, attrs, children: [], text: '' };
+      if (parent === holder) {
+        rootCount += 1;
+        if (rootCount > 1) return null;
+      }
+      parent.children.push(node);
+      if (!selfClosing) stack.push(node);
+      continue;
+    }
+    const lt = xml.indexOf('<', pos);
+    const end = lt === -1 ? len : lt;
+    const raw = xml.slice(pos, end);
+    if (stack.length === 1) {
+      if (raw.trim() !== '') return null;
+    } else {
+      if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(raw)) return null;
+      if (!isValidXmlEntities(raw)) return null;
+      stack[stack.length - 1].text += decodeXmlEntities(raw);
+    }
+    pos = end;
+    if (lt === -1) break;
+  }
+  if (stack.length !== 1 || rootCount !== 1) return null;
+  return holder.children[0];
+}
+
+function childElements(node, name) {
+  if (!node) return [];
+  return node.children.filter((child) => (name ? child.name === name : true));
+}
+
+function xmlFindElements(node, name, out = []) {
+  if (!node) return out;
+  for (const child of node.children) {
+    if (child.name === name) out.push(child);
+    xmlFindElements(child, name, out);
+  }
+  return out;
+}
+
+function xmlFindFirst(node, name) {
+  const found = xmlFindElements(node, name, []);
+  return found.length > 0 ? found[0] : null;
+}
+
+// ---------------------------------------------------------------------------
+// ZIP writer and reader
+
+function crc32(buf) {
+  if (!crc32.table) {
+    const table = new Uint32Array(256);
+    for (let n = 0; n < 256; n += 1) {
+      let c = n;
+      for (let k = 0; k < 8; k += 1) {
+        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      table[n] = c >>> 0;
+    }
+    crc32.table = table;
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = crc32.table[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildZip(entries) {
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  for (const [name, data] of entries) {
+    const nameBuf = Buffer.from(name, 'ascii');
+    const compressed = zlib.deflateRawSync(data);
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0x0021, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    chunks.push(local, nameBuf, compressed);
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 8);
+    cd.writeUInt16LE(8, 10);
+    cd.writeUInt16LE(0, 12);
+    cd.writeUInt16LE(0x0021, 14);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(compressed.length, 20);
+    cd.writeUInt32LE(data.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt16LE(0, 30);
+    cd.writeUInt16LE(0, 32);
+    cd.writeUInt16LE(0, 34);
+    cd.writeUInt16LE(0, 36);
+    cd.writeUInt32LE(0, 38);
+    cd.writeUInt32LE(offset, 42);
+    central.push(cd, nameBuf);
+    offset += local.length + nameBuf.length + compressed.length;
+  }
+  const cdStart = offset;
+  let cdSize = 0;
+  for (const part of central) cdSize += part.length;
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(cdStart, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...chunks, ...central, eocd]);
+}
+
+function isValidPartName(buf) {
+  if (!buf || buf.length === 0) return false;
+  for (const byte of buf) {
+    if (byte < 0x20 || byte >= 0x7f) return false;
+  }
+  const name = buf.toString('ascii');
+  if (name.startsWith('/') || name.includes('\\')) return false;
+  const segments = name.split('/');
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') return false;
+  }
+  return true;
+}
+
+function parseZip(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 22) {
+    return { ok: false, reason: 'invalid_zip' };
+  }
+  const minPos = Math.max(0, buffer.length - 65557);
+  let eocd = -1;
+  for (let i = buffer.length - 22; i >= minPos; i -= 1) {
+    if (buffer.readUInt32LE(i) !== 0x06054b50) continue;
+    const commentLen = buffer.readUInt16LE(i + 20);
+    if (i + 22 + commentLen === buffer.length) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd === -1) return { ok: false, reason: 'invalid_zip' };
+  const disk = buffer.readUInt16LE(eocd + 4);
+  const cdDisk = buffer.readUInt16LE(eocd + 6);
+  const countDisk = buffer.readUInt16LE(eocd + 8);
+  const count = buffer.readUInt16LE(eocd + 10);
+  const cdSize = buffer.readUInt32LE(eocd + 12);
+  const cdOffset = buffer.readUInt32LE(eocd + 16);
+  if (disk !== 0 || cdDisk !== 0 || countDisk !== count) {
+    return { ok: false, reason: 'invalid_zip' };
+  }
+  if (cdOffset + cdSize > eocd) return { ok: false, reason: 'invalid_zip' };
+
+  const entries = new Map();
+  let p = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  for (let n = 0; n < count; n += 1) {
+    if (p + 46 > cdEnd || buffer.readUInt32LE(p) !== 0x02014b50) {
+      return { ok: false, reason: 'invalid_zip' };
+    }
+    const flags = buffer.readUInt16LE(p + 8);
+    const method = buffer.readUInt16LE(p + 10);
+    const crc = buffer.readUInt32LE(p + 16);
+    const compSize = buffer.readUInt32LE(p + 20);
+    const uncompSize = buffer.readUInt32LE(p + 24);
+    const nameLen = buffer.readUInt16LE(p + 28);
+    const extraLen = buffer.readUInt16LE(p + 30);
+    const commentLen = buffer.readUInt16LE(p + 32);
+    const localOffset = buffer.readUInt32LE(p + 42);
+    if (p + 46 + nameLen + extraLen + commentLen > cdEnd) {
+      return { ok: false, reason: 'invalid_zip' };
+    }
+    if (flags & 0x1) return { ok: false, reason: 'invalid_zip' };
+    if (method !== 0 && method !== 8) return { ok: false, reason: 'invalid_zip' };
+    const nameBuf = buffer.subarray(p + 46, p + 46 + nameLen);
+    if (!isValidPartName(nameBuf)) return { ok: false, reason: 'invalid_zip' };
+    const name = nameBuf.toString('ascii');
+    if (entries.has(name)) return { ok: false, reason: 'invalid_zip' };
+    if (localOffset + 30 > buffer.length) return { ok: false, reason: 'invalid_zip' };
+    if (buffer.readUInt32LE(localOffset) !== 0x04034b50) {
+      return { ok: false, reason: 'invalid_zip' };
+    }
+    const lFlags = buffer.readUInt16LE(localOffset + 6);
+    const lMethod = buffer.readUInt16LE(localOffset + 8);
+    const lNameLen = buffer.readUInt16LE(localOffset + 26);
+    const lExtraLen = buffer.readUInt16LE(localOffset + 28);
+    if (lFlags & 0x1) return { ok: false, reason: 'invalid_zip' };
+    if (lMethod !== method) return { ok: false, reason: 'invalid_zip' };
+    const lNameStart = localOffset + 30;
+    if (lNameStart + lNameLen > buffer.length) return { ok: false, reason: 'invalid_zip' };
+    if (!buffer.subarray(lNameStart, lNameStart + lNameLen).equals(nameBuf)) {
+      return { ok: false, reason: 'invalid_zip' };
+    }
+    const dataStart = lNameStart + lNameLen + lExtraLen;
+    if (dataStart + compSize > buffer.length) return { ok: false, reason: 'invalid_zip' };
+    const raw = buffer.subarray(dataStart, dataStart + compSize);
+    let data;
+    try {
+      data = method === 0 ? Buffer.from(raw) : zlib.inflateRawSync(raw);
+    } catch {
+      return { ok: false, reason: 'invalid_zip' };
+    }
+    if (data.length !== uncompSize) return { ok: false, reason: 'invalid_zip' };
+    if (crc32(data) !== crc) return { ok: false, reason: 'crc_mismatch' };
+    entries.set(name, data);
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  if (p !== cdEnd) return { ok: false, reason: 'invalid_zip' };
+  return { ok: true, entries };
+}
+
+// ---------------------------------------------------------------------------
+// OOXML part builders
+
+const XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+
+function buildRelsXml(rels) {
+  const body = rels
+    .map((rel) => {
+      const mode = rel.mode ? ` TargetMode="${escapeXmlAttr(rel.mode)}"` : '';
+      return `<Relationship Id="${escapeXmlAttr(rel.id)}" Type="${escapeXmlAttr(rel.type)}" Target="${escapeXmlAttr(rel.target)}"${mode}/>`;
+    })
+    .join('');
+  return `${XML_DECL}<Relationships xmlns="${NS_REL}">${body}</Relationships>`;
+}
+
+function buildContentTypes(slideCount, hasNotes, notesIndexes) {
+  const items = [];
+  items.push(
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+  );
+  items.push('<Default Extension="xml" ContentType="application/xml"/>');
+  const override = (partName, contentType) => {
+    items.push(`<Override PartName="${partName}" ContentType="${contentType}"/>`);
+  };
+  override('/ppt/presentation.xml', CONTENT_TYPES.presentation);
+  override('/ppt/slideMasters/slideMaster1.xml', CONTENT_TYPES.slideMaster);
+  if (hasNotes) override('/ppt/notesMasters/notesMaster1.xml', CONTENT_TYPES.notesMaster);
+  override('/ppt/slideLayouts/slideLayout1.xml', CONTENT_TYPES.slideLayout);
+  override('/ppt/theme/theme1.xml', CONTENT_TYPES.theme);
+  if (hasNotes) override('/ppt/theme/theme2.xml', CONTENT_TYPES.theme);
+  override('/ppt/presProps.xml', CONTENT_TYPES.presProps);
+  override('/ppt/viewProps.xml', CONTENT_TYPES.viewProps);
+  override('/ppt/tableStyles.xml', CONTENT_TYPES.tableStyles);
+  for (let i = 1; i <= slideCount; i += 1) {
+    override(`/ppt/slides/slide${i}.xml`, CONTENT_TYPES.slide);
+  }
+  if (hasNotes) {
+    for (const i of notesIndexes) {
+      override(`/ppt/notesSlides/notesSlide${i}.xml`, CONTENT_TYPES.notesSlide);
+    }
+  }
+  override('/docProps/core.xml', CONTENT_TYPES.core);
+  override('/docProps/app.xml', CONTENT_TYPES.app);
+  return `${XML_DECL}<Types xmlns="${NS_CT}">${items.join('')}</Types>`;
+}
+
+function buildCoreXml() {
+  return (
+    `${XML_DECL}<cp:coreProperties` +
+    ' xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"' +
+    ' xmlns:dc="http://purl.org/dc/elements/1.1/"' +
+    ' xmlns:dcterms="http://purl.org/dc/terms/"' +
+    ' xmlns:dcmitype="http://purl.org/dc/dcmitype/"' +
+    ' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">' +
+    '<dc:title>Презентация Guide</dc:title><dc:creator>Guide</dc:creator>' +
+    '</cp:coreProperties>'
+  );
+}
+
+function buildAppXml(slideCount) {
+  return (
+    `${XML_DECL}<Properties` +
+    ' xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"' +
+    ' xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">' +
+    `<Application>Guide</Application><Slides>${slideCount}</Slides>` +
+    '</Properties>'
+  );
+}
+
+function buildPresPropsXml() {
+  return `${XML_DECL}<p:presentationPr xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}"/>`;
+}
+
+function buildViewPropsXml() {
+  return (
+    `${XML_DECL}<p:viewPr xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}">` +
+    '<p:normalViewPr><p:restoredLeft sz="15620"/><p:restoredTop sz="94660"/></p:normalViewPr>' +
+    '<p:slideViewPr><p:cSldViewPr><p:cViewPr varScale="1">' +
+    '<p:scale><a:sx n="100" d="100"/><a:sy n="100" d="100"/></p:scale>' +
+    '<p:origin x="0" y="0"/></p:cViewPr></p:cSldViewPr></p:slideViewPr>' +
+    '</p:viewPr>'
+  );
+}
+
+function buildTableStylesXml() {
+  return (
+    `${XML_DECL}<a:tblStyleLst xmlns:a="${NS_A}" ` +
+    'def="{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"/>'
+  );
+}
+
+function buildThemeXml(name) {
+  const clrSlots = [
+    '<a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>',
+    '<a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>',
+    `<a:dk2><a:srgbClr val="${PALETTE.text}"/></a:dk2>`,
+    `<a:lt2><a:srgbClr val="${PALETTE.card}"/></a:lt2>`,
+    `<a:accent1><a:srgbClr val="${PALETTE.accent}"/></a:accent1>`,
+    `<a:accent2><a:srgbClr val="${PALETTE.muted}"/></a:accent2>`,
+    `<a:accent3><a:srgbClr val="${PALETTE.border}"/></a:accent3>`,
+    '<a:accent4><a:srgbClr val="1D4ED8"/></a:accent4>',
+    '<a:accent5><a:srgbClr val="3B82F6"/></a:accent5>',
+    '<a:accent6><a:srgbClr val="94A3B8"/></a:accent6>',
+    `<a:hlink><a:srgbClr val="${PALETTE.accent}"/></a:hlink>`,
+    '<a:folHlink><a:srgbClr val="1D4ED8"/></a:folHlink>',
+  ].join('');
+  const font = (tag) =>
+    `<a:${tag}><a:latin typeface="Calibri"/><a:ea typeface="Calibri"/><a:cs typeface="Calibri"/></a:${tag}>`;
+  const solid = '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>';
+  const line = (w) => `<a:ln w="${w}">${solid}</a:ln>`;
+  const fillStyleLst = `<a:fillStyleLst>${solid}${solid}${solid}</a:fillStyleLst>`;
+  const lnStyleLst = `<a:lnStyleLst>${line(9525)}${line(12700)}${line(19050)}</a:lnStyleLst>`;
+  const effectStyleLst =
+    '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle>' +
+    '<a:effectStyle><a:effectLst/></a:effectStyle>' +
+    '<a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>';
+  const bgFillStyleLst = `<a:bgFillStyleLst>${solid}${solid}${solid}</a:bgFillStyleLst>`;
+  return (
+    `${XML_DECL}<a:theme xmlns:a="${NS_A}" name="${escapeXmlAttr(name)}">` +
+    '<a:themeElements>' +
+    `<a:clrScheme name="Guide">${clrSlots}</a:clrScheme>` +
+    `<a:fontScheme name="Guide">${font('majorFont')}${font('minorFont')}</a:fontScheme>` +
+    `<a:fmtScheme name="Guide">${fillStyleLst}${lnStyleLst}${effectStyleLst}${bgFillStyleLst}</a:fmtScheme>` +
+    '</a:themeElements></a:theme>'
+  );
+}
+
+function groupShapeXml() {
+  return (
+    '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>' +
+    '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>' +
+    '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+  );
+}
+
+function buildSlideMasterXml() {
+  return (
+    `${XML_DECL}<p:sldMaster xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}">` +
+    '<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>' +
+    `<p:spTree>${groupShapeXml()}</p:spTree></p:cSld>` +
+    '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" ' +
+    'accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>' +
+    '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>' +
+    '<p:txStyles>' +
+    '<p:titleStyle><a:lvl1pPr algn="l"><a:defRPr sz="2800" b="1"/></a:lvl1pPr></p:titleStyle>' +
+    '<p:bodyStyle><a:lvl1pPr><a:defRPr sz="1800"/></a:lvl1pPr></p:bodyStyle>' +
+    '<p:otherStyle><a:defPPr><a:defRPr lang="ru-RU"/></a:defPPr></p:otherStyle>' +
+    '</p:txStyles></p:sldMaster>'
+  );
+}
+
+function buildSlideMasterRels() {
+  return buildRelsXml([
+    { id: 'rId1', type: REL_TYPES.slideLayout, target: '../slideLayouts/slideLayout1.xml' },
+    { id: 'rId2', type: REL_TYPES.theme, target: '../theme/theme1.xml' },
+  ]);
+}
+
+function buildSlideLayoutXml() {
+  return (
+    `${XML_DECL}<p:sldLayout xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}" type="blank" preserve="1">` +
+    `<p:cSld name="Пустой"><p:spTree>${groupShapeXml()}</p:spTree></p:cSld>` +
+    '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>'
+  );
+}
+
+function buildSlideLayoutRels() {
+  return buildRelsXml([
+    { id: 'rId1', type: REL_TYPES.slideMaster, target: '../slideMasters/slideMaster1.xml' },
+  ]);
+}
+
+function buildNotesMasterXml() {
+  return (
+    `${XML_DECL}<p:notesMaster xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}">` +
+    '<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>' +
+    `<p:spTree>${groupShapeXml()}` +
+    '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Заметки"/>' +
+    '<p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr>' +
+    '<p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>' +
+    '<p:spPr><a:xfrm><a:off x="685800" y="4343400"/><a:ext cx="5486400" cy="8229600"/></a:xfrm>' +
+    '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>' +
+    '<p:txBody><a:bodyPr wrap="square"/><a:lstStyle/><a:p><a:endParaRPr lang="ru-RU"/></a:p></p:txBody>' +
+    '</p:sp></p:spTree></p:cSld>' +
+    '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" ' +
+    'accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>' +
+    '</p:notesMaster>'
+  );
+}
+
+function buildNotesMasterRels() {
+  return buildRelsXml([
+    { id: 'rId1', type: REL_TYPES.theme, target: '../theme/theme2.xml' },
+  ]);
+}
+
+function buildNotesSlideXml(notes) {
+  const text = escapeXmlText(notes);
+  return (
+    `${XML_DECL}<p:notes xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}">` +
+    '<p:cSld><p:spTree>' +
+    groupShapeXml() +
+    '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Заметки"/>' +
+    '<p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr>' +
+    '<p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>' +
+    '<p:spPr><a:xfrm><a:off x="685800" y="4343400"/><a:ext cx="5486400" cy="8229600"/></a:xfrm>' +
+    '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>' +
+    '<p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>' +
+    `<a:p><a:r><a:rPr lang="ru-RU" sz="1200"/><a:t>${text}</a:t></a:r></a:p>` +
+    '</p:txBody></p:sp></p:spTree></p:cSld>' +
+    '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>'
+  );
+}
+
+function buildNotesSlideRels(slideIndex) {
+  return buildRelsXml([
+    { id: 'rId1', type: REL_TYPES.notesMaster, target: '../notesMasters/notesMaster1.xml' },
+    { id: 'rId2', type: REL_TYPES.slide, target: `../slides/slide${slideIndex}.xml` },
+  ]);
+}
+
+function buildSlideRels(slideIndex, hasNotes) {
+  const rels = [
+    { id: 'rId1', type: REL_TYPES.slideLayout, target: '../slideLayouts/slideLayout1.xml' },
+  ];
+  if (hasNotes) {
+    rels.push({
+      id: 'rId2',
+      type: REL_TYPES.notesSlide,
+      target: `../notesSlides/notesSlide${slideIndex}.xml`,
+    });
+  }
+  return buildRelsXml(rels);
+}
+
+function buildPackageRelsXml() {
+  return buildRelsXml([
+    { id: 'rId1', type: REL_TYPES.officeDocument, target: 'ppt/presentation.xml' },
+    { id: 'rId2', type: REL_TYPES.coreProperties, target: 'docProps/core.xml' },
+    { id: 'rId3', type: REL_TYPES.extendedProperties, target: 'docProps/app.xml' },
+  ]);
+}
+
+function buildPresentationParts(plan) {
+  const slides = plan.slides;
+  const notesIndexes = [];
+  for (let i = 0; i < slides.length; i += 1) {
+    if (typeof slides[i].notes === 'string' && slides[i].notes !== '') notesIndexes.push(i + 1);
+  }
+  const hasNotes = notesIndexes.length > 0;
+  const rels = [];
+  let nextRelId = 1;
+  const slideRelIds = new Map();
+  rels.push({
+    id: `rId${nextRelId++}`,
+    type: REL_TYPES.slideMaster,
+    target: 'slideMasters/slideMaster1.xml',
+  });
+  const masterRelId = rels[0].id;
+  let notesMasterRelId = null;
+  if (hasNotes) {
+    notesMasterRelId = `rId${nextRelId++}`;
+    rels.push({
+      id: notesMasterRelId,
+      type: REL_TYPES.notesMaster,
+      target: 'notesMasters/notesMaster1.xml',
+    });
+  }
+  for (let i = 1; i <= slides.length; i += 1) {
+    const id = `rId${nextRelId++}`;
+    slideRelIds.set(i, id);
+    rels.push({ id, type: REL_TYPES.slide, target: `slides/slide${i}.xml` });
+  }
+  rels.push({ id: `rId${nextRelId++}`, type: REL_TYPES.presProps, target: 'presProps.xml' });
+  rels.push({ id: `rId${nextRelId++}`, type: REL_TYPES.viewProps, target: 'viewProps.xml' });
+  rels.push({ id: `rId${nextRelId++}`, type: REL_TYPES.tableStyles, target: 'tableStyles.xml' });
+  rels.push({ id: `rId${nextRelId++}`, type: REL_TYPES.theme, target: 'theme/theme1.xml' });
+
+  const masterIds = `<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="${masterRelId}"/></p:sldMasterIdLst>`;
+  const notesMasterIds = hasNotes
+    ? `<p:notesMasterIdLst><p:notesMasterId r:id="${notesMasterRelId}"/></p:notesMasterIdLst>`
+    : '';
+  let sldIds = '';
+  for (let i = 1; i <= slides.length; i += 1) {
+    sldIds += `<p:sldId id="${256 + i - 1}" r:id="${slideRelIds.get(i)}"/>`;
+  }
+  const defaultTextStyle =
+    '<p:defaultTextStyle><a:defPPr><a:defRPr lang="ru-RU"/></a:defPPr>' +
+    '<a:lvl1pPr marL="0" algn="l"><a:defRPr sz="1800" kern="1200">' +
+    `<a:solidFill><a:srgbClr val="${PALETTE.text}"/></a:solidFill>` +
+    '<a:latin typeface="Calibri"/></a:defRPr></a:lvl1pPr></p:defaultTextStyle>';
+  const presentationXml =
+    `${XML_DECL}<p:presentation xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}">` +
+    masterIds +
+    notesMasterIds +
+    `<p:sldIdLst>${sldIds}</p:sldIdLst>` +
+    `<p:sldSz cx="${SLIDE_W}" cy="${SLIDE_H}" type="screen16x9"/>` +
+    '<p:notesSz cx="6858000" cy="9144000"/>' +
+    defaultTextStyle +
+    '</p:presentation>';
+  return {
+    presentationXml,
+    presentationRelsXml: buildRelsXml(rels),
+    hasNotes,
+    notesIndexes,
+    slideCount: slides.length,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Slide layout
+
+function scaledSz(base, scale) {
+  return Math.max(MIN_FONT_SZ, Math.round(base * scale));
+}
+
+function lineHeightFor(sz) {
+  return Math.round(sz * 158.75);
+}
+
+function charsPerLine(width, sz) {
+  return Math.max(8, Math.floor(width / (sz * 63.5)));
+}
+
+function countLines(text, width, sz) {
+  const cpl = charsPerLine(width, sz);
+  let lines = 0;
+  for (const part of String(text).split('\n')) {
+    lines += Math.max(1, Math.ceil(part.length / cpl));
+  }
+  return lines;
+}
+
+function textHeight(text, width, sz, pad) {
+  return countLines(text, width, sz) * lineHeightFor(sz) + pad;
+}
+
+function makeTextItem(text, baseSz, color, bold) {
+  return {
+    height(scale, width) {
+      const sz = scaledSz(baseSz, scale);
+      return textHeight(text, Math.max(1, width - 2 * TEXT_INSET_X), sz, 60960);
+    },
+    emit(x, y, w, h, scale, out) {
+      const sz = scaledSz(baseSz, scale);
+      out.push({
+        x,
+        y,
+        cx: w,
+        cy: h,
+        paras: [{ runs: [{ text, sz, b: !!bold, color }] }],
+      });
+    },
+  };
+}
+
+function makeStatsItems(block, width) {
+  const items = block.items;
+  const rows = [];
+  for (let i = 0; i < items.length; i += 4) rows.push(items.slice(i, i + 4));
+  return rows.map((row) => ({
+    height(scale, w) {
+      const gap = GAP;
+      const cardW = Math.floor((w - gap * (row.length - 1)) / row.length);
+      const innerW = Math.max(1, cardW - 2 * TEXT_INSET_X);
+      const valueSz = scaledSz(2400, scale);
+      const labelSz = scaledSz(1600, scale);
+      let maxH = 0;
+      for (const item of row) {
+        const h =
+          textHeight(item.value, innerW, valueSz, 45720) +
+          textHeight(item.label, innerW, labelSz, 45720) +
+          182880;
+        if (h > maxH) maxH = h;
+      }
+      return maxH;
+    },
+    emit(x, y, w, h, scale, out) {
+      const gap = GAP;
+      const cardW = Math.floor((w - gap * (row.length - 1)) / row.length);
+      row.forEach((item, idx) => {
+        out.push({
+          x: x + idx * (cardW + gap),
+          y,
+          cx: cardW,
+          cy: h,
+          fill: PALETTE.card,
+          line: PALETTE.border,
+          paras: [
+            { align: 'ctr', runs: [{ text: item.value, sz: scaledSz(2400, scale), b: true, color: PALETTE.accent }] },
+            { align: 'ctr', runs: [{ text: item.label, sz: scaledSz(1600, scale), color: PALETTE.muted }] },
+          ],
+        });
+      });
+    },
+  }));
+}
+
+function makeBarsItems(block) {
+  return block.items.map((item) => ({
+    height(scale, w) {
+      const sz = scaledSz(1400, scale);
+      const labelW = Math.floor(w * 0.3);
+      return Math.max(365760, textHeight(item.label, Math.max(1, labelW - 2 * TEXT_INSET_X), sz, 45720));
+    },
+    emit(x, y, w, h, scale, out) {
+      const sz = scaledSz(1400, scale);
+      const labelW = Math.floor(w * 0.3);
+      const valueW = Math.floor(w * 0.14);
+      const trackX = x + labelW + GAP / 2;
+      const trackW = Math.max(0, w - labelW - valueW - GAP);
+      const trackH = Math.max(1, Math.min(h, 182880));
+      const trackY = y + Math.floor((h - trackH) / 2);
+      out.push({ x, y, cx: labelW, cy: h, paras: [{ runs: [{ text: item.label, sz, color: PALETTE.text }] }] });
+      out.push({ x: trackX, y: trackY, cx: trackW, cy: trackH, fill: PALETTE.border });
+      const fillW = Math.round((trackW * item.percent) / 100);
+      if (fillW > 0) out.push({ x: trackX, y: trackY, cx: fillW, cy: trackH, fill: PALETTE.accent });
+      out.push({
+        x: x + w - valueW,
+        y,
+        cx: valueW,
+        cy: h,
+        paras: [{ align: 'r', runs: [{ text: item.value, sz, b: true, color: PALETTE.text }] }],
+      });
+    },
+  }));
+}
+
+function makeStepsItems(block) {
+  const badge = 457200;
+  return block.items.map((item) => ({
+    height(scale, w) {
+      const sz = scaledSz(1600, scale);
+      const textW = Math.max(1, w - badge - GAP - 2 * TEXT_INSET_X);
+      return Math.max(badge, textHeight(item.text, textW, sz, 60960));
+    },
+    emit(x, y, w, h, scale, out) {
+      const sz = scaledSz(1600, scale);
+      const badgeH = Math.max(1, Math.min(badge, h));
+      out.push({
+        x,
+        y: y + Math.floor((h - badgeH) / 2),
+        cx: badgeH,
+        cy: badgeH,
+        prst: 'ellipse',
+        fill: PALETTE.accent,
+        anchor: 'ctr',
+        paras: [{ align: 'ctr', runs: [{ text: item.num, sz, b: true, color: PALETTE.white }] }],
+      });
+      const textX = x + badge + GAP;
+      const textW = Math.max(0, w - badge - GAP);
+      out.push({ x: textX, y, cx: textW, cy: h, paras: [{ runs: [{ text: item.text, sz, color: PALETTE.text }] }] });
+    },
+  }));
+}
+
+function prosConsColumnHeight(column, width, scale) {
+  const titleSz = scaledSz(1800, scale);
+  const itemSz = scaledSz(1600, scale);
+  let h = textHeight(column.title, Math.max(1, width - 2 * TEXT_INSET_X), titleSz, 45720);
+  for (const item of column.items) {
+    h += textHeight(`• ${item}`, Math.max(1, width - 2 * TEXT_INSET_X), itemSz, 45720);
+  }
+  return h + 91440;
+}
+
+function makeProsCons(block) {
+  const gap = 182880;
+  return {
+    height(scale, w) {
+      const colW = Math.floor((w - gap) / 2);
+      return Math.max(
+        prosConsColumnHeight(block.pros, colW, scale),
+        prosConsColumnHeight(block.cons, colW, scale)
+      );
+    },
+    emit(x, y, w, h, scale, out) {
+      const colW = Math.floor((w - gap) / 2);
+      const titleSz = scaledSz(1800, scale);
+      const itemSz = scaledSz(1600, scale);
+      [block.pros, block.cons].forEach((column, idx) => {
+        const paras = [{ runs: [{ text: column.title, sz: titleSz, b: true, color: PALETTE.text }] }];
+        for (const item of column.items) {
+          paras.push({ runs: [{ text: `• ${item}`, sz: itemSz, color: PALETTE.text }] });
+        }
+        out.push({
+          x: x + idx * (colW + gap),
+          y,
+          cx: colW,
+          cy: h,
+          fill: PALETTE.card,
+          line: PALETTE.border,
+          paras,
+        });
+      });
+    },
+  };
+}
+
+function makeVisual(block) {
+  return {
+    height(scale, w) {
+      const sz = scaledSz(1800, scale);
+      return Math.max(914400, textHeight(block.label, Math.max(1, w - 2 * 182880), sz, 182880));
+    },
+    emit(x, y, w, h, scale, out) {
+      out.push({
+        x,
+        y,
+        cx: w,
+        cy: h,
+        fill: PALETTE.card,
+        line: PALETTE.border,
+        anchor: 'ctr',
+        paras: [{ align: 'ctr', runs: [{ text: block.label, sz: scaledSz(1800, scale), color: PALETTE.muted }] }],
+      });
+    },
+  };
+}
+
+function makeBlockItems(block) {
+  switch (block.type) {
+    case 'paragraph':
+      return [makeTextItem(block.text, 1600, PALETTE.text, false)];
+    case 'bullets':
+      return block.items.map((item, idx) =>
+        makeTextItem(block.ordered ? `${idx + 1}. ${item}` : `• ${item}`, 1600, PALETTE.text, false)
+      );
+    case 'stats':
+      return makeStatsItems(block);
+    case 'bars':
+      return makeBarsItems(block);
+    case 'steps':
+      return makeStepsItems(block);
+    case 'pros-cons':
+      return [makeProsCons(block)];
+    case 'visual':
+      return [makeVisual(block)];
+    default:
+      return [];
+  }
+}
+
+function buildSlideShapes(slide) {
+  const shapes = [];
+  if (slide.kind === 'group-intro') {
+    shapes.push({
+      x: 274320,
+      y: MARGIN_Y,
+      cx: 91440,
+      cy: SLIDE_H - 2 * MARGIN_Y,
+      fill: PALETTE.accent,
+    });
+  }
+  const items = [];
+  items.push(makeTextItem(slide.title, 2800, PALETTE.text, true));
+  if (typeof slide.lead === 'string' && slide.lead !== '') {
+    items.push(makeTextItem(slide.lead, 1800, PALETTE.accent, true));
+  }
+  if (Array.isArray(slide.blocks)) {
+    for (const block of slide.blocks) {
+      for (const item of makeBlockItems(block)) items.push(item);
+    }
+  }
+
+  const hasNote = typeof slide.note === 'string' && slide.note !== '';
+  const noteSz = 1100;
+  const noteH = hasNote
+    ? textHeight(slide.note, Math.max(1, CONTENT_W - 2 * TEXT_INSET_X), noteSz, 60960)
+    : 0;
+  const bottom = SLIDE_H - MARGIN_Y;
+  const noteY = hasNote ? bottom - noteH : bottom;
+  const blocksBottom = hasNote ? noteY - GAP : bottom;
+  const available = Math.max(0, blocksBottom - MARGIN_Y);
+
+  const measureAll = (scale) => {
+    let total = 0;
+    for (const item of items) total += item.height(scale, CONTENT_W);
+    if (items.length > 1) total += GAP * (items.length - 1);
+    return total;
+  };
+
+  let scale = MIN_FONT_SZ / 2800;
+  for (let s = 20; s >= 10; s -= 1) {
+    const candidate = s / 20;
+    if (measureAll(candidate) <= available) {
+      scale = candidate;
+      break;
+    }
+  }
+  const fitted = measureAll(scale) <= available;
+  const minScale = MIN_FONT_SZ / 2800;
+  const rawHeights = items.map((item) => item.height(fitted ? scale : minScale, CONTENT_W));
+  let heights = rawHeights;
+  const rawTotal = rawHeights.reduce((a, b) => a + b, 0) + GAP * Math.max(0, items.length - 1);
+  if (!fitted && rawTotal > available) {
+    const factor = rawTotal > 0 ? available / rawTotal : 0;
+    heights = rawHeights.map((h) => Math.max(1, Math.floor(h * factor)));
+    scale = minScale;
+  }
+
+  let y = MARGIN_Y;
+  const gapScaled = fitted ? GAP : Math.max(1, Math.floor(GAP * (rawTotal > 0 ? available / rawTotal : 0)));
+  for (let idx = 0; idx < items.length; idx += 1) {
+    let h = heights[idx];
+    if (y + h > blocksBottom) h = Math.max(0, blocksBottom - y);
+    items[idx].emit(MARGIN_X, y, CONTENT_W, h, scale, shapes);
+    y += h + gapScaled;
+    if (y > blocksBottom) y = blocksBottom;
+  }
+
+  if (hasNote) {
+    shapes.push({
+      x: MARGIN_X,
+      y: noteY,
+      cx: CONTENT_W,
+      cy: noteH,
+      paras: [{ runs: [{ text: slide.note, sz: noteSz, color: PALETTE.muted }] }],
+    });
+  }
+  return shapes;
+}
+
+function renderShape(shape, id) {
+  const parts = [];
+  parts.push('<p:sp>');
+  parts.push(
+    `<p:nvSpPr><p:cNvPr id="${id}" name="Shape ${id}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>`
+  );
+  let spPr =
+    `<p:spPr><a:xfrm><a:off x="${shape.x}" y="${shape.y}"/><a:ext cx="${shape.cx}" cy="${shape.cy}"/></a:xfrm>` +
+    `<a:prstGeom prst="${shape.prst || 'rect'}"><a:avLst/></a:prstGeom>`;
+  if (shape.fill) spPr += `<a:solidFill><a:srgbClr val="${shape.fill}"/></a:solidFill>`;
+  if (shape.line) {
+    spPr += `<a:ln w="12700"><a:solidFill><a:srgbClr val="${shape.line}"/></a:solidFill></a:ln>`;
+  }
+  spPr += '</p:spPr>';
+  parts.push(spPr);
+  let bodyPr = `<a:bodyPr wrap="square" lIns="${TEXT_INSET_X}" tIns="45720" rIns="${TEXT_INSET_X}" bIns="45720"`;
+  if (shape.anchor) bodyPr += ` anchor="${shape.anchor}"`;
+  bodyPr += '/>';
+  parts.push(`<p:txBody>${bodyPr}<a:lstStyle/>`);
+  const paras = shape.paras && shape.paras.length > 0 ? shape.paras : [{ runs: [] }];
+  for (const para of paras) {
+    parts.push('<a:p>');
+    if (para.align) parts.push(`<a:pPr algn="${para.align}"/>`);
+    for (const run of para.runs) {
+      parts.push(
+        `<a:r><a:rPr lang="ru-RU" sz="${run.sz}"${run.b ? ' b="1"' : ''}>` +
+          `<a:solidFill><a:srgbClr val="${run.color}"/></a:solidFill>` +
+          `<a:latin typeface="Calibri"/><a:cs typeface="Calibri"/></a:rPr>` +
+          `<a:t>${escapeXmlText(run.text)}</a:t></a:r>`
+      );
+    }
+    parts.push('<a:endParaRPr lang="ru-RU"/></a:p>');
+  }
+  parts.push('</p:txBody></p:sp>');
+  return parts.join('');
+}
+
+function buildSlideXml(slide) {
+  const shapes = buildSlideShapes(slide);
+  let shapeXml = '';
+  for (let i = 0; i < shapes.length; i += 1) {
+    shapeXml += renderShape(shapes[i], i + 2);
+  }
+  return (
+    `${XML_DECL}<p:sld xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}">` +
+    '<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>' +
+    `<p:spTree>${groupShapeXml()}${shapeXml}</p:spTree></p:cSld>` +
+    '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>'
+  );
+}
+
+function buildPackageParts(plan) {
+  const pres = buildPresentationParts(plan);
+  const parts = [];
+  const add = (name, content) => parts.push([name, content]);
+  add('[Content_Types].xml', buildContentTypes(pres.slideCount, pres.hasNotes, pres.notesIndexes));
+  add('_rels/.rels', buildPackageRelsXml());
+  add('docProps/core.xml', buildCoreXml());
+  add('docProps/app.xml', buildAppXml(pres.slideCount));
+  add('ppt/presentation.xml', pres.presentationXml);
+  add('ppt/_rels/presentation.xml.rels', pres.presentationRelsXml);
+  add('ppt/presProps.xml', buildPresPropsXml());
+  add('ppt/viewProps.xml', buildViewPropsXml());
+  add('ppt/tableStyles.xml', buildTableStylesXml());
+  add('ppt/theme/theme1.xml', buildThemeXml('Guide'));
+  add('ppt/slideMasters/slideMaster1.xml', buildSlideMasterXml());
+  add('ppt/slideMasters/_rels/slideMaster1.xml.rels', buildSlideMasterRels());
+  add('ppt/slideLayouts/slideLayout1.xml', buildSlideLayoutXml());
+  add('ppt/slideLayouts/_rels/slideLayout1.xml.rels', buildSlideLayoutRels());
+  const notesSet = new Set(pres.notesIndexes);
+  for (let i = 1; i <= pres.slideCount; i += 1) {
+    const slide = plan.slides[i - 1];
+    add(`ppt/slides/slide${i}.xml`, buildSlideXml(slide));
+    add(`ppt/slides/_rels/slide${i}.xml.rels`, buildSlideRels(i, notesSet.has(i)));
+  }
+  if (pres.hasNotes) {
+    add('ppt/notesMasters/notesMaster1.xml', buildNotesMasterXml());
+    add('ppt/notesMasters/_rels/notesMaster1.xml.rels', buildNotesMasterRels());
+    add('ppt/theme/theme2.xml', buildThemeXml('Guide Notes'));
+    for (const i of pres.notesIndexes) {
+      add(`ppt/notesSlides/notesSlide${i}.xml`, buildNotesSlideXml(plan.slides[i - 1].notes));
+      add(`ppt/notesSlides/_rels/notesSlide${i}.xml.rels`, buildNotesSlideRels(i));
+    }
+  }
+  return parts;
+}
+
+function buildPptx(plan) {
+  const check = validatePlan(plan);
+  if (!check.ok) throw new PptxError('INVALID_PLAN', check.reason);
+  const parts = buildPackageParts(plan);
+  let totalXmlBytes = 0;
+  for (const [, content] of parts) totalXmlBytes += Buffer.byteLength(content, 'utf8');
+  if (totalXmlBytes > MAX_PPTX_BYTES) throw new PptxError('BUILD_FAILED', 'too_large');
+  const entries = parts.map(([name, content]) => [name, Buffer.from(content, 'utf8')]);
+  const buffer = buildZip(entries);
+  if (buffer.length > MAX_PPTX_BYTES) throw new PptxError('BUILD_FAILED', 'too_large');
+  const validation = validatePptx(buffer);
+  if (!validation.ok) throw new PptxError('BUILD_FAILED', validation.reason);
+  return buffer;
+}
+
+// ---------------------------------------------------------------------------
+// validatePptx
+
+const ALWAYS_PARTS = [
+  '[Content_Types].xml',
+  '_rels/.rels',
+  'docProps/core.xml',
+  'docProps/app.xml',
+  'ppt/presentation.xml',
+  'ppt/_rels/presentation.xml.rels',
+  'ppt/presProps.xml',
+  'ppt/viewProps.xml',
+  'ppt/tableStyles.xml',
+  'ppt/theme/theme1.xml',
+  'ppt/slideMasters/slideMaster1.xml',
+  'ppt/slideMasters/_rels/slideMaster1.xml.rels',
+  'ppt/slideLayouts/slideLayout1.xml',
+  'ppt/slideLayouts/_rels/slideLayout1.xml.rels',
+];
+
+const THEME_SLOTS = [
+  'dk1', 'lt1', 'dk2', 'lt2',
+  'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6',
+  'hlink', 'folHlink',
+];
+
+function validateThemeTree(root) {
+  if (!root || root.name !== 'a:theme') return false;
+  if (!root.attrs.name) return false;
+  const elements = childElements(root, 'a:themeElements')[0];
+  if (!elements) return false;
+  const clr = childElements(elements, 'a:clrScheme')[0];
+  if (!clr || !clr.attrs.name) return false;
+  const slots = childElements(clr);
+  if (slots.length !== THEME_SLOTS.length) return false;
+  for (let i = 0; i < THEME_SLOTS.length; i += 1) {
+    const slot = slots[i];
+    if (slot.name !== `a:${THEME_SLOTS[i]}`) return false;
+    const color = childElements(slot).find(
+      (child) => child.name === 'a:sysClr' || child.name === 'a:srgbClr'
+    );
+    if (!color) return false;
+  }
+  const font = childElements(elements, 'a:fontScheme')[0];
+  if (!font || !font.attrs.name) return false;
+  for (const fontTag of ['a:majorFont', 'a:minorFont']) {
+    const fontNode = childElements(font, fontTag)[0];
+    if (!fontNode) return false;
+    for (const prop of ['a:latin', 'a:ea', 'a:cs']) {
+      const propNode = childElements(fontNode, prop)[0];
+      if (!propNode || !propNode.attrs.typeface) return false;
+    }
+  }
+  const fmt = childElements(elements, 'a:fmtScheme')[0];
+  if (!fmt || !fmt.attrs.name) return false;
+  for (const listTag of ['a:fillStyleLst', 'a:lnStyleLst', 'a:effectStyleLst', 'a:bgFillStyleLst']) {
+    const list = childElements(fmt, listTag)[0];
+    if (!list) return false;
+    if (childElements(list).length < 3) return false;
+  }
+  return true;
+}
+
+function validatePresentationTree(root, slideCount) {
+  if (!root || root.name !== 'p:presentation') return false;
+  const order = [
+    'p:sldMasterIdLst',
+    'p:notesMasterIdLst',
+    'p:sldIdLst',
+    'p:sldSz',
+    'p:notesSz',
+    'p:defaultTextStyle',
+  ];
+  let lastIdx = -1;
+  const positions = {};
+  for (const child of childElements(root)) {
+    const idx = order.indexOf(child.name);
+    if (idx === -1) continue;
+    if (idx <= lastIdx) return false;
+    lastIdx = idx;
+    positions[child.name] = child;
+  }
+  for (const required of [
+    'p:sldMasterIdLst',
+    'p:sldIdLst',
+    'p:sldSz',
+    'p:notesSz',
+    'p:defaultTextStyle',
+  ]) {
+    if (!positions[required]) return false;
+  }
+  const sldSz = positions['p:sldSz'];
+  if (
+    sldSz.attrs.cx !== String(SLIDE_W) ||
+    sldSz.attrs.cy !== String(SLIDE_H) ||
+    sldSz.attrs.type !== 'screen16x9'
+  ) {
+    return false;
+  }
+  if (childElements(positions['p:sldMasterIdLst'], 'p:sldMasterId').length < 1) return false;
+  const sldIds = childElements(positions['p:sldIdLst'], 'p:sldId');
+  if (sldIds.length !== slideCount) return false;
+  const seenIds = new Set();
+  for (const sldId of sldIds) {
+    const idNum = Number(sldId.attrs.id);
+    if (!Number.isInteger(idNum) || idNum < 256 || seenIds.has(idNum)) return false;
+    seenIds.add(idNum);
+    if (!sldId.attrs['r:id']) return false;
+  }
+  return true;
+}
+
+function relsSource(name) {
+  if (name === '_rels/.rels') return { ok: true, source: '', baseDir: '' };
+  const match = /^(.*?)_rels\/([^/]+)\.rels$/.exec(name);
+  if (!match) return { ok: false };
+  const baseDir = match[1].replace(/\/$/, '');
+  return { ok: true, source: match[1] + match[2], baseDir };
+}
+
+function resolveRelTarget(baseDir, target) {
+  if (typeof target !== 'string' || target === '') return null;
+  if (target.startsWith('/') || target.includes('\\')) return null;
+  const out = [];
+  if (baseDir !== '') {
+    for (const segment of baseDir.split('/')) {
+      if (segment !== '') out.push(segment);
+    }
+  }
+  for (const segment of target.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      if (out.length === 0) return null;
+      out.pop();
+    } else {
+      out.push(segment);
+    }
+  }
+  return out.join('/');
+}
+
+function parseRelsTree(tree) {
+  if (!tree || tree.name !== 'Relationships') return null;
+  const rels = [];
+  for (const child of childElements(tree)) {
+    if (child.name !== 'Relationship') return null;
+    const id = child.attrs.Id;
+    const type = child.attrs.Type;
+    const target = child.attrs.Target;
+    if (!id || !type || !target) return null;
+    rels.push({ id, type, target, mode: child.attrs.TargetMode || null });
+  }
+  return rels;
+}
+
+function hasForbiddenElement(node, names) {
+  if (!node) return false;
+  if (names.has(node.name)) return true;
+  for (const attrName of Object.keys(node.attrs)) {
+    if (names.has(attrName)) return true;
+  }
+  for (const child of node.children) {
+    if (hasForbiddenElement(child, names)) return true;
+  }
+  return false;
+}
+
+function validatePackage(parts) {
+  for (const name of ALWAYS_PARTS) {
+    if (!parts.has(name)) return { ok: false, reason: 'missing_part' };
+  }
+
+  for (const name of parts.keys()) {
+    if (!name.startsWith('ppt/slides/')) continue;
+    if (/^ppt\/slides\/slide\d+\.xml$/.test(name)) continue;
+    if (/^ppt\/slides\/_rels\/slide\d+\.xml\.rels$/.test(name)) continue;
+    return { ok: false, reason: 'invalid_slides' };
+  }
+  const slideNames = [...parts.keys()].filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n));
+  const slideIdx = slideNames
+    .map((n) => Number(/slide(\d+)\.xml$/.exec(n)[1]))
+    .sort((a, b) => a - b);
+  if (slideIdx.length === 0) return { ok: false, reason: 'missing_part' };
+  for (let i = 0; i < slideIdx.length; i += 1) {
+    if (slideIdx[i] !== i + 1) return { ok: false, reason: 'missing_part' };
+  }
+  const slideCount = slideIdx.length;
+
+  const notesNames = [...parts.keys()].filter((n) => /^ppt\/notesSlides\/notesSlide\d+\.xml$/.test(n));
+  const notesIdx = notesNames
+    .map((n) => Number(/notesSlide(\d+)\.xml$/.exec(n)[1]))
+    .sort((a, b) => a - b);
+  for (const idx of notesIdx) {
+    if (idx < 1 || idx > slideCount) return { ok: false, reason: 'invalid_notes' };
+  }
+
+  for (let i = 1; i <= slideCount; i += 1) {
+    if (!parts.has(`ppt/slides/slide${i}.xml`)) return { ok: false, reason: 'missing_part' };
+    if (!parts.has(`ppt/slides/_rels/slide${i}.xml.rels`)) {
+      return { ok: false, reason: 'missing_part' };
+    }
+  }
+  for (const idx of notesIdx) {
+    if (!parts.has(`ppt/notesSlides/_rels/notesSlide${idx}.xml.rels`)) {
+      return { ok: false, reason: 'missing_part' };
+    }
+  }
+
+  const trees = new Map();
+  for (const [name, data] of parts) {
+    if (!name.endsWith('.xml') && !name.endsWith('.rels')) continue;
+    const tree = parseXmlDocument(data.toString('utf8'));
+    if (!tree) return { ok: false, reason: 'invalid_xml' };
+    trees.set(name, tree);
+  }
+
+  const forbidden = new Set(['a:hlinkClick', 'r:link', 'p:oleObj']);
+  for (const tree of trees.values()) {
+    if (hasForbiddenElement(tree, forbidden)) {
+      return { ok: false, reason: 'forbidden_element' };
+    }
+  }
+
+  const relsBySource = new Map();
+  for (const [name, tree] of trees) {
+    if (!name.endsWith('.rels')) continue;
+    const info = relsSource(name);
+    if (!info.ok) return { ok: false, reason: 'invalid_zip' };
+    if (info.source !== '' && !parts.has(info.source)) {
+      return { ok: false, reason: 'missing_part' };
+    }
+    const rels = parseRelsTree(tree);
+    if (!rels) return { ok: false, reason: 'invalid_xml' };
+    const ids = new Set();
+    for (const rel of rels) {
+      if (ids.has(rel.id)) return { ok: false, reason: 'invalid_rel' };
+      ids.add(rel.id);
+      if (rel.mode === 'External') return { ok: false, reason: 'external_target' };
+      if (rel.mode !== null && rel.mode !== 'Internal') {
+        return { ok: false, reason: 'invalid_rel' };
+      }
+      if (!ALLOWED_REL_TYPES.has(rel.type)) {
+        return { ok: false, reason: 'invalid_rel_type' };
+      }
+      const resolved = resolveRelTarget(info.baseDir, rel.target);
+      if (!resolved) return { ok: false, reason: 'invalid_rel' };
+      if (!parts.has(resolved)) return { ok: false, reason: 'missing_part' };
+      rel.resolved = resolved;
+    }
+    relsBySource.set(info.source, rels);
+  }
+
+  const pkgRels = relsBySource.get('');
+  if (!pkgRels) return { ok: false, reason: 'missing_part' };
+  for (const [type, target] of [
+    [REL_TYPES.officeDocument, 'ppt/presentation.xml'],
+    [REL_TYPES.coreProperties, 'docProps/core.xml'],
+    [REL_TYPES.extendedProperties, 'docProps/app.xml'],
+  ]) {
+    if (!pkgRels.some((r) => r.type === type && r.resolved === target)) {
+      return { ok: false, reason: 'invalid_rel' };
+    }
+  }
+
+  for (let i = 1; i <= slideCount; i += 1) {
+    const rels = relsBySource.get(`ppt/slides/slide${i}.xml`);
+    if (!rels) return { ok: false, reason: 'missing_part' };
+    const layoutRels = rels.filter((r) => r.type === REL_TYPES.slideLayout);
+    if (layoutRels.length !== 1) return { ok: false, reason: 'invalid_rel' };
+    const notesRels = rels.filter((r) => r.type === REL_TYPES.notesSlide);
+    if (notesRels.length > 1) return { ok: false, reason: 'invalid_notes' };
+    if (notesRels.length === 1) {
+      const expected = `ppt/notesSlides/notesSlide${i}.xml`;
+      if (notesRels[0].resolved !== expected) return { ok: false, reason: 'invalid_notes' };
+    }
+  }
+  for (const idx of notesIdx) {
+    const rels = relsBySource.get(`ppt/slides/slide${idx}.xml`);
+    if (!rels || !rels.some((r) => r.type === REL_TYPES.notesSlide)) {
+      return { ok: false, reason: 'invalid_notes' };
+    }
+  }
+
+  const hasNotes = notesIdx.length > 0;
+
+  const presTree = trees.get('ppt/presentation.xml');
+  if (!validatePresentationTree(presTree, slideCount)) {
+    return { ok: false, reason: 'missing_element' };
+  }
+  const presRels = relsBySource.get('ppt/presentation.xml');
+  if (!presRels) return { ok: false, reason: 'missing_part' };
+  for (const type of [
+    REL_TYPES.slideMaster,
+    REL_TYPES.presProps,
+    REL_TYPES.viewProps,
+    REL_TYPES.tableStyles,
+    REL_TYPES.theme,
+  ]) {
+    if (!presRels.some((r) => r.type === type)) {
+      return { ok: false, reason: 'invalid_rel' };
+    }
+  }
+  const presSlideRels = presRels.filter((r) => r.type === REL_TYPES.slide);
+  if (presSlideRels.length !== slideCount) return { ok: false, reason: 'invalid_rel' };
+  for (let i = 1; i <= slideCount; i += 1) {
+    if (!presSlideRels.some((r) => r.resolved === `ppt/slides/slide${i}.xml`)) {
+      return { ok: false, reason: 'invalid_rel' };
+    }
+  }
+  const sldIdLst = childElements(presTree, 'p:sldIdLst')[0];
+  for (const sldId of childElements(sldIdLst, 'p:sldId')) {
+    const relId = sldId.attrs['r:id'];
+    if (!presRels.some((r) => r.id === relId && r.type === REL_TYPES.slide)) {
+      return { ok: false, reason: 'invalid_rel' };
+    }
+  }
+  if (hasNotes) {
+    if (!presRels.some((r) => r.type === REL_TYPES.notesMaster)) {
+      return { ok: false, reason: 'invalid_notes' };
+    }
+    if (childElements(presTree, 'p:notesMasterIdLst').length === 0) {
+      return { ok: false, reason: 'invalid_notes' };
+    }
+  } else {
+    if (presRels.some((r) => r.type === REL_TYPES.notesMaster)) {
+      return { ok: false, reason: 'invalid_notes' };
+    }
+    if (childElements(presTree, 'p:notesMasterIdLst').length > 0) {
+      return { ok: false, reason: 'invalid_notes' };
+    }
+    for (const name of [
+      'ppt/notesMasters/notesMaster1.xml',
+      'ppt/notesMasters/_rels/notesMaster1.xml.rels',
+      'ppt/theme/theme2.xml',
+    ]) {
+      if (parts.has(name)) return { ok: false, reason: 'invalid_notes' };
+    }
+  }
+
+  const masterTree = trees.get('ppt/slideMasters/slideMaster1.xml');
+  if (!masterTree || masterTree.name !== 'p:sldMaster') {
+    return { ok: false, reason: 'missing_element' };
+  }
+  if (!xmlFindFirst(masterTree, 'p:cSld')) return { ok: false, reason: 'missing_element' };
+  if (childElements(masterTree, 'p:clrMap').length === 0) {
+    return { ok: false, reason: 'missing_element' };
+  }
+  const layoutIdLst = childElements(masterTree, 'p:sldLayoutIdLst')[0];
+  if (!layoutIdLst || childElements(layoutIdLst, 'p:sldLayoutId').length === 0) {
+    return { ok: false, reason: 'missing_element' };
+  }
+  if (childElements(masterTree, 'p:txStyles').length === 0) {
+    return { ok: false, reason: 'missing_element' };
+  }
+  const masterRels = relsBySource.get('ppt/slideMasters/slideMaster1.xml');
+  if (!masterRels) return { ok: false, reason: 'missing_part' };
+  if (
+    !masterRels.some((r) => r.type === REL_TYPES.slideLayout) ||
+    !masterRels.some((r) => r.type === REL_TYPES.theme && r.resolved === 'ppt/theme/theme1.xml')
+  ) {
+    return { ok: false, reason: 'invalid_rel' };
+  }
+
+  const layoutTree = trees.get('ppt/slideLayouts/slideLayout1.xml');
+  if (!layoutTree || layoutTree.name !== 'p:sldLayout') {
+    return { ok: false, reason: 'missing_element' };
+  }
+  if (!xmlFindFirst(layoutTree, 'p:cSld') || !xmlFindFirst(layoutTree, 'p:clrMapOvr')) {
+    return { ok: false, reason: 'missing_element' };
+  }
+  const layoutRels = relsBySource.get('ppt/slideLayouts/slideLayout1.xml');
+  if (!layoutRels) return { ok: false, reason: 'missing_part' };
+  if (!layoutRels.some((r) => r.type === REL_TYPES.slideMaster)) {
+    return { ok: false, reason: 'invalid_rel' };
+  }
+
+  for (let i = 1; i <= slideCount; i += 1) {
+    const tree = trees.get(`ppt/slides/slide${i}.xml`);
+    if (!tree || tree.name !== 'p:sld') return { ok: false, reason: 'missing_element' };
+    if (!xmlFindFirst(tree, 'p:cSld') || !xmlFindFirst(tree, 'p:spTree')) {
+      return { ok: false, reason: 'missing_element' };
+    }
+  }
+
+  if (hasNotes) {
+    const notesMasterTree = trees.get('ppt/notesMasters/notesMaster1.xml');
+    if (!notesMasterTree || notesMasterTree.name !== 'p:notesMaster') {
+      return { ok: false, reason: 'missing_part' };
+    }
+    if (
+      !xmlFindFirst(notesMasterTree, 'p:cSld') ||
+      !xmlFindFirst(notesMasterTree, 'p:clrMap')
+    ) {
+      return { ok: false, reason: 'missing_element' };
+    }
+    const notesMasterRels = relsBySource.get('ppt/notesMasters/notesMaster1.xml');
+    if (
+      !notesMasterRels ||
+      !notesMasterRels.some(
+        (r) => r.type === REL_TYPES.theme && r.resolved === 'ppt/theme/theme2.xml'
+      )
+    ) {
+      return { ok: false, reason: 'invalid_rel' };
+    }
+    if (!trees.get('ppt/theme/theme2.xml')) {
+      return { ok: false, reason: 'missing_part' };
+    }
+    for (const idx of notesIdx) {
+      const tree = trees.get(`ppt/notesSlides/notesSlide${idx}.xml`);
+      if (!tree || tree.name !== 'p:notes') return { ok: false, reason: 'invalid_notes' };
+      if (!xmlFindFirst(tree, 'p:cSld')) return { ok: false, reason: 'missing_element' };
+      const phNodes = xmlFindElements(tree, 'p:ph');
+      if (!phNodes.some((node) => node.attrs.type === 'body')) {
+        return { ok: false, reason: 'invalid_notes' };
+      }
+      const rels = relsBySource.get(`ppt/notesSlides/notesSlide${idx}.xml`);
+      if (!rels) return { ok: false, reason: 'missing_part' };
+      if (
+        !rels.some(
+          (r) => r.type === REL_TYPES.notesMaster && r.resolved === 'ppt/notesMasters/notesMaster1.xml'
+        )
+      ) {
+        return { ok: false, reason: 'invalid_notes' };
+      }
+      if (
+        !rels.some(
+          (r) => r.type === REL_TYPES.slide && r.resolved === `ppt/slides/slide${idx}.xml`
+        )
+      ) {
+        return { ok: false, reason: 'invalid_notes' };
+      }
+    }
+  }
+
+  if (!validateThemeTree(trees.get('ppt/theme/theme1.xml'))) {
+    return { ok: false, reason: 'invalid_theme' };
+  }
+  if (hasNotes && !validateThemeTree(trees.get('ppt/theme/theme2.xml'))) {
+    return { ok: false, reason: 'invalid_theme' };
+  }
+
+  const ctTree = trees.get('[Content_Types].xml');
+  if (!ctTree || ctTree.name !== 'Types') {
+    return { ok: false, reason: 'missing_override' };
+  }
+  const defaults = new Map();
+  const overrides = new Map();
+  for (const child of childElements(ctTree)) {
+    if (child.name === 'Default') {
+      if (!child.attrs.Extension || !child.attrs.ContentType) {
+        return { ok: false, reason: 'missing_override' };
+      }
+      defaults.set(child.attrs.Extension, child.attrs.ContentType);
+    } else if (child.name === 'Override') {
+      if (!child.attrs.PartName || !child.attrs.ContentType) {
+        return { ok: false, reason: 'missing_override' };
+      }
+      overrides.set(child.attrs.PartName, child.attrs.ContentType);
+    } else {
+      return { ok: false, reason: 'missing_override' };
+    }
+  }
+  if (
+    defaults.get('rels') !== 'application/vnd.openxmlformats-package.relationships+xml' ||
+    defaults.get('xml') !== 'application/xml'
+  ) {
+    return { ok: false, reason: 'missing_override' };
+  }
+  const expectedCt = new Map([
+    ['/ppt/presentation.xml', CONTENT_TYPES.presentation],
+    ['/ppt/slideMasters/slideMaster1.xml', CONTENT_TYPES.slideMaster],
+    ['/ppt/slideLayouts/slideLayout1.xml', CONTENT_TYPES.slideLayout],
+    ['/ppt/theme/theme1.xml', CONTENT_TYPES.theme],
+    ['/ppt/presProps.xml', CONTENT_TYPES.presProps],
+    ['/ppt/viewProps.xml', CONTENT_TYPES.viewProps],
+    ['/ppt/tableStyles.xml', CONTENT_TYPES.tableStyles],
+    ['/docProps/core.xml', CONTENT_TYPES.core],
+    ['/docProps/app.xml', CONTENT_TYPES.app],
+  ]);
+  for (let i = 1; i <= slideCount; i += 1) {
+    expectedCt.set(`/ppt/slides/slide${i}.xml`, CONTENT_TYPES.slide);
+  }
+  if (hasNotes) {
+    expectedCt.set('/ppt/notesMasters/notesMaster1.xml', CONTENT_TYPES.notesMaster);
+    expectedCt.set('/ppt/theme/theme2.xml', CONTENT_TYPES.theme);
+    for (const idx of notesIdx) {
+      expectedCt.set(`/ppt/notesSlides/notesSlide${idx}.xml`, CONTENT_TYPES.notesSlide);
+    }
+  }
+  for (const [partName, contentType] of expectedCt) {
+    if (!overrides.has(partName) || overrides.get(partName) !== contentType) {
+      return { ok: false, reason: 'missing_override' };
+    }
+  }
+  for (const partName of overrides.keys()) {
+    if (!expectedCt.has(partName)) return { ok: false, reason: 'missing_part' };
+  }
+  for (const name of parts.keys()) {
+    if (!name.endsWith('.xml') || name === '[Content_Types].xml') continue;
+    if (!overrides.has(`/${name}`)) return { ok: false, reason: 'missing_override' };
+  }
+
+  return { ok: true };
+}
+
+function validatePptx(buffer) {
+  try {
+    if (!Buffer.isBuffer(buffer)) return { ok: false, reason: 'invalid_zip' };
+    if (buffer.length > MAX_PPTX_BYTES) return { ok: false, reason: 'too_large' };
+    const parsed = parseZip(buffer);
+    if (!parsed.ok) return parsed;
+    return validatePackage(parsed.entries);
+  } catch {
+    return { ok: false, reason: 'invalid_zip' };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// writePptxAtomic
+
+function writePptxAtomic(outPath, buffer) {
+  const temp = `${outPath}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    fs.writeFileSync(temp, buffer);
+    fs.renameSync(temp, outPath);
+  } catch (err) {
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
 module.exports = {
   PptxError,
   deckHtmlToPlan,
   validatePlan,
   planPreservesDraft,
+  buildPptx,
+  validatePptx,
+  writePptxAtomic,
 };

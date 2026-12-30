@@ -2,13 +2,175 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const zlib = require('node:zlib');
 
 const {
   PptxError,
   deckHtmlToPlan,
   validatePlan,
   planPreservesDraft,
+  buildPptx,
+  validatePptx,
+  writePptxAtomic,
 } = require('./pptx.cjs');
+
+const MAX_PPTX_BYTES = 20 * 1024 * 1024;
+
+function crc32(buf) {
+  if (!crc32.table) {
+    const table = new Uint32Array(256);
+    for (let n = 0; n < 256; n += 1) {
+      let c = n;
+      for (let k = 0; k < 8; k += 1) {
+        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      table[n] = c >>> 0;
+    }
+    crc32.table = table;
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = crc32.table[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function readZip(buffer) {
+  let eocd = -1;
+  const minPos = Math.max(0, buffer.length - 65557);
+  for (let i = buffer.length - 22; i >= minPos; i -= 1) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd === -1) throw new Error('EOCD not found');
+  const count = buffer.readUInt16LE(eocd + 10);
+  const cdOffset = buffer.readUInt32LE(eocd + 16);
+  const entries = new Map();
+  let p = cdOffset;
+  for (let n = 0; n < count; n += 1) {
+    if (buffer.readUInt32LE(p) !== 0x02014b50) throw new Error('bad central header');
+    const method = buffer.readUInt16LE(p + 10);
+    const crc = buffer.readUInt32LE(p + 16);
+    const compSize = buffer.readUInt32LE(p + 20);
+    const nameLen = buffer.readUInt16LE(p + 28);
+    const extraLen = buffer.readUInt16LE(p + 30);
+    const commentLen = buffer.readUInt16LE(p + 32);
+    const localOffset = buffer.readUInt32LE(p + 42);
+    const name = buffer.toString('utf8', p + 46, p + 46 + nameLen);
+    if (buffer.readUInt32LE(localOffset) !== 0x04034b50) throw new Error('bad local header');
+    const lNameLen = buffer.readUInt16LE(localOffset + 26);
+    const lExtraLen = buffer.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    const raw = buffer.subarray(dataStart, dataStart + compSize);
+    const data = method === 0 ? Buffer.from(raw) : zlib.inflateRawSync(raw);
+    entries.set(name, { data, method, crc });
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+function makeZip(entries, options = {}) {
+  const method = options.method === undefined ? 0 : options.method;
+  const pairs = entries instanceof Map ? [...entries.entries()] : Object.entries(entries);
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  for (const [name, value] of pairs) {
+    const data = Buffer.isBuffer(value) ? value : Buffer.from(value);
+    const nameBuf = Buffer.from(name, 'utf8');
+    const payload = method === 8 ? zlib.deflateRawSync(data) : data;
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0x0021, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(payload.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    chunks.push(local, nameBuf, payload);
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 8);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt16LE(0, 12);
+    cd.writeUInt16LE(0x0021, 14);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(payload.length, 20);
+    cd.writeUInt32LE(data.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt16LE(0, 30);
+    cd.writeUInt16LE(0, 32);
+    cd.writeUInt16LE(0, 34);
+    cd.writeUInt16LE(0, 36);
+    cd.writeUInt32LE(0, 38);
+    cd.writeUInt32LE(offset, 42);
+    central.push(cd, nameBuf);
+    offset += 30 + nameBuf.length + payload.length;
+  }
+  const cdStart = offset;
+  let cdSize = 0;
+  for (const part of central) cdSize += part.length;
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(pairs.length, 8);
+  eocd.writeUInt16LE(pairs.length, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(cdStart, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...chunks, ...central, eocd]);
+}
+
+function validParts(plan) {
+  const buf = buildPptx(plan);
+  const entries = readZip(buf);
+  const parts = new Map();
+  for (const [name, entry] of entries) parts.set(name, entry.data);
+  return parts;
+}
+
+function slideXml(parts, i) {
+  return parts.get(`ppt/slides/slide${i}.xml`).toString('utf8');
+}
+
+function notesXml(parts, i) {
+  return parts.get(`ppt/notesSlides/notesSlide${i}.xml`).toString('utf8');
+}
+
+function xmlText(parts, name) {
+  return parts.get(name).toString('utf8');
+}
+
+function replaceOnce(text, search, replacement) {
+  const idx = text.indexOf(search);
+  assert.notEqual(idx, -1, `substring not found: ${search}`);
+  return text.slice(0, idx) + replacement + text.slice(idx + search.length);
+}
+
+function withPart(parts, name, text) {
+  const next = new Map(parts);
+  next.set(name, Buffer.from(text, 'utf8'));
+  return next;
+}
+
+function withoutPart(parts, name) {
+  const next = new Map(parts);
+  next.delete(name);
+  return next;
+}
 
 const SUFFIX = ' … (сокращено)';
 
@@ -544,4 +706,582 @@ test('planPreservesDraft: unicode words and zero significant words', () => {
   const zeroDraft = planOf([{ title: 'Шаг 1, 2', blocks: [] }]);
   const zeroCandidate = planOf([{ title: 'Другой 1, 2', blocks: [] }]);
   assert.deepEqual(planPreservesDraft(zeroDraft, zeroCandidate), { ok: true });
+});
+
+function minimalPlan() {
+  return planOf([
+    {
+      kind: 'content',
+      title: 'Первый слайд',
+      lead: 'Ключевая мысль',
+      blocks: [
+        { type: 'paragraph', text: 'Абзац текста' },
+        { type: 'bullets', ordered: false, items: ['Пункт 1', 'Пункт 2'] },
+      ],
+    },
+    { kind: 'content', title: 'Второй слайд', blocks: [] },
+  ]);
+}
+
+function notesPlan() {
+  return planOf([
+    {
+      kind: 'content',
+      title: 'Слайд с заметками',
+      lead: 'Лид первого',
+      note: 'Сноска первого',
+      notes: 'Секретные заметки докладчика',
+      blocks: [{ type: 'paragraph', text: 'Абзац первого' }],
+    },
+    {
+      kind: 'group-intro',
+      title: 'Разделитель',
+      lead: 'Лид второго',
+      note: 'Сноска второго',
+      blocks: [{ type: 'bullets', ordered: false, items: ['Пункт второго'] }],
+    },
+  ]);
+}
+
+function allBlocksPlan() {
+  return planOf([
+    {
+      kind: 'content',
+      title: 'Все блоки',
+      lead: 'Лид со всеми блоками',
+      note: 'Нижняя сноска',
+      notes: 'Заметки со всех сторон',
+      blocks: [
+        { type: 'paragraph', text: 'Абзац' },
+        { type: 'bullets', ordered: false, items: ['Пункт 1', 'Пункт 2'] },
+        { type: 'bullets', ordered: true, items: ['Шаг 1', 'Шаг 2'] },
+        { type: 'stats', items: [{ value: '3', label: 'файла' }, { value: '18%', label: 'рост' }] },
+        { type: 'bars', items: [{ label: 'Node', value: '18%', percent: 18 }, { label: 'Пусто', value: '0%', percent: 0 }] },
+        { type: 'steps', items: [{ num: '1', text: 'Первый шаг' }] },
+        {
+          type: 'pros-cons',
+          pros: { title: 'За', items: ['Плюс 1'] },
+          cons: { title: 'Против', items: ['Минус 1'] },
+        },
+        { type: 'visual', label: 'Подпись к графику' },
+      ],
+    },
+  ]);
+}
+
+const ALWAYS_PARTS = [
+  '[Content_Types].xml',
+  '_rels/.rels',
+  'docProps/core.xml',
+  'docProps/app.xml',
+  'ppt/presentation.xml',
+  'ppt/_rels/presentation.xml.rels',
+  'ppt/presProps.xml',
+  'ppt/viewProps.xml',
+  'ppt/tableStyles.xml',
+  'ppt/theme/theme1.xml',
+  'ppt/slideMasters/slideMaster1.xml',
+  'ppt/slideMasters/_rels/slideMaster1.xml.rels',
+  'ppt/slideLayouts/slideLayout1.xml',
+  'ppt/slideLayouts/_rels/slideLayout1.xml.rels',
+];
+
+test('buildPptx: minimal plan yields valid package without notes parts', () => {
+  const plan = minimalPlan();
+  const buf = buildPptx(plan);
+  assert.equal(buf[0], 0x50);
+  assert.deepEqual(validatePptx(buf), { ok: true });
+
+  const zip = readZip(buf);
+  const names = [...zip.keys()];
+  for (const name of ALWAYS_PARTS) assert.ok(zip.has(name), `missing ${name}`);
+  assert.ok(zip.has('ppt/slides/slide1.xml'));
+  assert.ok(zip.has('ppt/slides/_rels/slide1.xml.rels'));
+  assert.ok(zip.has('ppt/slides/slide2.xml'));
+  assert.ok(zip.has('ppt/slides/_rels/slide2.xml.rels'));
+
+  assert.equal(names.some((n) => n.startsWith('ppt/notesSlides/')), false);
+  assert.equal(names.some((n) => n.startsWith('ppt/notesMasters/')), false);
+  assert.equal(zip.has('ppt/theme/theme2.xml'), false);
+
+  const presentation = zip.get('ppt/presentation.xml').data.toString('utf8');
+  assert.match(presentation, /<p:sldSz cx="12192000" cy="6858000" type="screen16x9"\/>/);
+  assert.equal((presentation.match(/<p:sldId /g) || []).length, 2);
+  assert.ok(presentation.includes('p:defaultTextStyle'));
+  assert.equal(presentation.includes('p:notesMasterIdLst'), false);
+
+  const app = zip.get('docProps/app.xml').data.toString('utf8');
+  assert.ok(app.includes('<Slides>2</Slides>'));
+
+  const presRels = zip.get('ppt/_rels/presentation.xml.rels').data.toString('utf8');
+  for (const suffix of ['slide', 'slideMaster', 'presProps', 'viewProps', 'tableStyles', 'theme']) {
+    assert.ok(
+      presRels.includes(`http://schemas.openxmlformats.org/officeDocument/2006/relationships/${suffix}`),
+      `presentation rels missing ${suffix}`
+    );
+  }
+
+  const s1 = slideXml(validParts(plan), 1);
+  for (const text of ['Первый слайд', 'Абзац текста', 'Пункт 1', 'Пункт 2']) {
+    assert.ok(s1.includes(text), `slide1 missing ${text}`);
+  }
+  assert.equal(s1.includes('hlinkClick'), false);
+  assert.equal(s1.includes('oleObj'), false);
+  const allRels = names
+    .filter((n) => n.endsWith('.rels'))
+    .map((n) => zip.get(n).data.toString('utf8'))
+    .join('\n');
+  assert.equal(allRels.includes('TargetMode="External"'), false);
+
+  // Store-only repackage must still validate (method 0 supported).
+  const storeEntries = new Map();
+  for (const [name, entry] of zip) storeEntries.set(name, entry.data);
+  const storeZip = makeZip(storeEntries, { method: 0 });
+  assert.deepEqual(validatePptx(storeZip), { ok: true });
+});
+
+test('buildPptx: notes only for slides with notes, note at bottom, presentation order', () => {
+  const plan = notesPlan();
+  const buf = buildPptx(plan);
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  const parts = validParts(plan);
+  const names = [...parts.keys()];
+
+  assert.ok(parts.has('ppt/notesSlides/notesSlide1.xml'));
+  assert.ok(parts.has('ppt/notesSlides/_rels/notesSlide1.xml.rels'));
+  assert.equal(parts.has('ppt/notesSlides/notesSlide2.xml'), false);
+  assert.equal(parts.has('ppt/notesSlides/_rels/notesSlide2.xml.rels'), false);
+
+  const ns1Rels = xmlText(parts, 'ppt/notesSlides/_rels/notesSlide1.xml.rels');
+  assert.ok(ns1Rels.includes('/relationships/notesMaster'));
+  assert.ok(ns1Rels.includes('Target="../notesMasters/notesMaster1.xml"'));
+  assert.ok(ns1Rels.includes('/relationships/slide'));
+  assert.ok(ns1Rels.includes('Target="../slides/slide1.xml"'));
+
+  const notesMaster = xmlText(parts, 'ppt/notesMasters/notesMaster1.xml');
+  assert.ok(notesMaster.includes('<p:ph type="body"'));
+  const notesMasterRels = xmlText(parts, 'ppt/notesMasters/_rels/notesMaster1.xml.rels');
+  assert.ok(notesMasterRels.includes('Target="../theme/theme2.xml"'));
+
+  const presentation = xmlText(parts, 'ppt/presentation.xml');
+  assert.ok(presentation.includes('p:notesMasterIdLst'));
+  const iMaster = presentation.indexOf('p:sldMasterIdLst');
+  const iNotesMaster = presentation.indexOf('p:notesMasterIdLst');
+  const iSlides = presentation.indexOf('p:sldIdLst');
+  const iSz = presentation.indexOf('p:sldSz');
+  const iNotesSz = presentation.indexOf('p:notesSz');
+  const iDefault = presentation.indexOf('p:defaultTextStyle');
+  assert.ok(iMaster < iNotesMaster && iNotesMaster < iSlides && iSlides < iSz && iSz < iNotesSz && iNotesSz < iDefault);
+
+  const ns1 = notesXml(parts, 1);
+  assert.ok(ns1.includes('Секретные заметки докладчика'));
+  assert.equal(slideXml(parts, 1).includes('Секретные заметки докладчика'), false);
+  assert.ok(slideXml(parts, 1).includes('Сноска первого'));
+  assert.ok(slideXml(parts, 2).includes('Сноска второго'));
+
+  const ct = xmlText(parts, '[Content_Types].xml');
+  assert.ok(ct.includes('PartName="/ppt/notesMasters/notesMaster1.xml"'));
+  assert.ok(ct.includes('PartName="/ppt/theme/theme2.xml"'));
+  assert.ok(ct.includes('PartName="/ppt/notesSlides/notesSlide1.xml"'));
+
+  // note is below every lead/block shape on both slide kinds.
+  const shapesOf = (xml) => {
+    const out = [];
+    const re = /<p:sp>([\s\S]*?)<\/p:sp>/g;
+    let m = re.exec(xml);
+    while (m) {
+      const body = m[1];
+      const off = /<a:off x="(\d+)" y="(\d+)"\/>/.exec(body);
+      const texts = [...body.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)].map((x) => x[1]);
+      if (off) out.push({ y: Number(off[2]), texts });
+      m = re.exec(xml);
+    }
+    return out;
+  };
+  for (const [slideIndex, noteText] of [[1, 'Сноска первого'], [2, 'Сноска второго']]) {
+    const shapes = shapesOf(slideXml(parts, slideIndex));
+    const noteShape = shapes.find((s) => s.texts.some((t) => t.includes(noteText)));
+    assert.ok(noteShape, `note shape not found on slide ${slideIndex}`);
+    const others = shapes.filter((s) => s !== noteShape && s.texts.length > 0 && s.texts.some((t) => t.trim() !== ''));
+    assert.ok(others.length > 0);
+    const maxOtherY = Math.max(...others.map((s) => s.y));
+    assert.ok(noteShape.y > maxOtherY, `note y ${noteShape.y} must exceed ${maxOtherY} on slide ${slideIndex}`);
+  }
+});
+
+test('buildPptx: escapes xml text and strips illegal control characters', () => {
+  const plan = planOf([
+    {
+      kind: 'content',
+      title: 'A & B <x> "q" \'s\'\u0001\u000b',
+      blocks: [{ type: 'paragraph', text: 'Текст & ещё' }],
+    },
+  ]);
+  const parts = validParts(plan);
+  const s1 = slideXml(parts, 1);
+  assert.deepEqual(validatePptx(buildPptx(plan)), { ok: true });
+  assert.ok(s1.includes('&amp;'));
+  assert.ok(s1.includes('&lt;'));
+  assert.ok(s1.includes('&gt;'));
+  assert.equal(s1.includes('\u0001'), false);
+  assert.equal(s1.includes('\u000b'), false);
+  assert.equal(s1.includes('<x>'), false);
+  const decoded = s1
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+  assert.ok(decoded.includes('A & B <x> "q" \'s\''));
+  assert.ok(decoded.includes('Текст & ещё'));
+});
+
+test('buildPptx: deterministic bytes', () => {
+  const plan = allBlocksPlan();
+  assert.deepEqual(buildPptx(plan), buildPptx(plan));
+});
+
+test('buildPptx: invalid plan throws INVALID_PLAN', () => {
+  assert.throws(
+    () => buildPptx({ version: 2, slides: [] }),
+    (e) => e instanceof PptxError && e.code === 'INVALID_PLAN'
+  );
+});
+
+test('buildPptx: oversized xml throws BUILD_FAILED before zip', () => {
+  const item = '&'.repeat(2790);
+  const items = Array.from({ length: 50 }, () => item);
+  const blocks = Array.from({ length: 30 }, () => ({ type: 'bullets', items }));
+  const plan = { version: 1, slides: [{ title: 'Большой', blocks }] };
+  assert.equal(validatePlan(plan).ok, true);
+  assert.throws(
+    () => buildPptx(plan),
+    (e) => e instanceof PptxError && e.code === 'BUILD_FAILED'
+  );
+});
+
+test('validatePptx: rejects empty, non-zip, truncated and oversized buffers', () => {
+  const valid = buildPptx(minimalPlan());
+  for (const bad of [Buffer.alloc(0), Buffer.from('not a zip'), valid.subarray(0, valid.length - 12)]) {
+    const res = validatePptx(bad);
+    assert.equal(res.ok, false);
+    assert.equal(typeof res.reason, 'string');
+  }
+  assert.deepEqual(validatePptx(Buffer.alloc(MAX_PPTX_BYTES + 1)), {
+    ok: false,
+    reason: 'too_large',
+  });
+});
+
+function corruptFirstEntry(zipBuf) {
+  const buf = Buffer.from(zipBuf);
+  let eocd = buf.length - 22;
+  while (buf.readUInt32LE(eocd) !== 0x06054b50) eocd -= 1;
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  const localOffset = buf.readUInt32LE(cdOffset + 42);
+  const lNameLen = buf.readUInt16LE(localOffset + 26);
+  const lExtraLen = buf.readUInt16LE(localOffset + 28);
+  const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+  buf[dataStart] ^= 0xff;
+  return buf;
+}
+
+test('validatePptx: rejects corrupted crc and malformed zip names', () => {
+  const parts = validParts(minimalPlan());
+  const store = makeZip(parts, { method: 0 });
+  assert.deepEqual(validatePptx(store), { ok: true });
+  assert.deepEqual(validatePptx(corruptFirstEntry(store)), {
+    ok: false,
+    reason: 'crc_mismatch',
+  });
+
+  const evil = new Map(parts);
+  evil.set('../evil.xml', Buffer.from('<x/>'));
+  const res = validatePptx(makeZip(evil));
+  assert.deepEqual(res, { ok: false, reason: 'invalid_zip' });
+});
+
+test('validatePptx: rejects missing parts and overrides', () => {
+  const parts = validParts(minimalPlan());
+  const ct = parts.get('[Content_Types].xml').toString('utf8');
+
+  const cases = [];
+  cases.push(withoutPart(parts, '[Content_Types].xml'));
+  cases.push(withoutPart(parts, 'ppt/presentation.xml'));
+  cases.push(withoutPart(parts, 'ppt/slides/slide1.xml'));
+  cases.push(withoutPart(parts, 'ppt/slides/_rels/slide1.xml.rels'));
+  cases.push(
+    withPart(
+      parts,
+      '[Content_Types].xml',
+      ct.replace(
+        /<Override PartName="\/ppt\/slides\/slide1\.xml" ContentType="[^"]*"\/>/,
+        ''
+      )
+    )
+  );
+  cases.push(
+    withPart(
+      parts,
+      '[Content_Types].xml',
+      ct.replace(
+        /(<Override PartName="\/ppt\/slides\/slide1\.xml" ContentType=")[^"]*(")/,
+        '$1application/vnd.openxmlformats-officedocument.theme+xml$2'
+      )
+    )
+  );
+  cases.push(
+    withPart(
+      parts,
+      '[Content_Types].xml',
+      ct.replace(/<Default Extension="rels" ContentType="[^"]*"\/>/, '')
+    )
+  );
+
+  for (const mutated of cases) {
+    const res = validatePptx(makeZip(mutated));
+    assert.equal(res.ok, false, res.reason);
+    assert.equal(typeof res.reason, 'string');
+  }
+});
+
+test('validatePptx: rejects bad xml and missing required elements', () => {
+  const parts = validParts(minimalPlan());
+  const pres = xmlText(parts, 'ppt/presentation.xml');
+  const master = xmlText(parts, 'ppt/slideMasters/slideMaster1.xml');
+  const theme = xmlText(parts, 'ppt/theme/theme1.xml');
+  const s1 = slideXml(parts, 1);
+  const cases = [];
+
+  cases.push(withPart(parts, 'ppt/presentation.xml', pres.replace(/<p:sldSz[^>]*\/>/, '')));
+  cases.push(
+    withPart(parts, 'ppt/presentation.xml', pres.replace('cx="12192000"', 'cx="1000"'))
+  );
+  cases.push(
+    withPart(
+      parts,
+      'ppt/presentation.xml',
+      pres.replace(/<p:defaultTextStyle>[\s\S]*?<\/p:defaultTextStyle>/, '')
+    )
+  );
+  cases.push(withPart(parts, 'ppt/presentation.xml', pres.replace(/<p:notesSz[^>]*\/>/, '')));
+  {
+    const mStub = /(<p:sldMasterIdLst>[\s\S]*?<\/p:sldMasterIdLst>)/.exec(pres);
+    const sStub = /(<p:sldIdLst>[\s\S]*?<\/p:sldIdLst>)/.exec(pres);
+    assert.ok(mStub && sStub);
+    const swapped = pres.replace(mStub[1], '@@M@@').replace(sStub[1], mStub[1]).replace('@@M@@', sStub[1]);
+    cases.push(withPart(parts, 'ppt/presentation.xml', swapped));
+  }
+  cases.push(
+    withPart(parts, 'ppt/slideMasters/slideMaster1.xml', master.replace(/<p:clrMap [^>]*\/>/, ''))
+  );
+  cases.push(
+    withPart(
+      parts,
+      'ppt/slideMasters/slideMaster1.xml',
+      master.replace(/<p:sldLayoutIdLst>[\s\S]*?<\/p:sldLayoutIdLst>/, '')
+    )
+  );
+  cases.push(
+    withPart(
+      parts,
+      'ppt/slideMasters/slideMaster1.xml',
+      master.replace(/<p:txStyles>[\s\S]*?<\/p:txStyles>/, '')
+    )
+  );
+  cases.push(
+    withPart(
+      parts,
+      'ppt/theme/theme1.xml',
+      theme.replace(/(<a:theme\b[^>]*?)\s+name="[^"]*"/, '$1')
+    )
+  );
+  cases.push(
+    withPart(parts, 'ppt/theme/theme1.xml', theme.replace(/<a:accent3>[\s\S]*?<\/a:accent3>/, ''))
+  );
+  {
+    const minorStart = theme.indexOf('<a:minorFont>');
+    assert.ok(minorStart !== -1);
+    const before = theme.slice(0, minorStart);
+    const after = theme.slice(minorStart).replace(/<a:ea\b[^>]*\/>/, '');
+    cases.push(withPart(parts, 'ppt/theme/theme1.xml', before + after));
+  }
+  {
+    const lnStart = theme.indexOf('<a:lnStyleLst>');
+    const lnEnd = theme.indexOf('</a:lnStyleLst>');
+    assert.ok(lnStart !== -1 && lnEnd !== -1);
+    const inner = theme.slice(lnStart + '<a:lnStyleLst>'.length, lnEnd);
+    const lastLn = inner.lastIndexOf('<a:ln ');
+    assert.ok(lastLn !== -1);
+    const trimmedInner = inner.slice(0, lastLn);
+    const mutated =
+      theme.slice(0, lnStart + '<a:lnStyleLst>'.length) +
+      trimmedInner +
+      theme.slice(lnEnd);
+    cases.push(withPart(parts, 'ppt/theme/theme1.xml', mutated));
+  }
+  cases.push(withPart(parts, 'ppt/slides/slide1.xml', s1.replace('</p:sld>', '</p:sld')));
+  cases.push(
+    withPart(parts, 'ppt/slides/slide1.xml', s1.replace('Абзац текста', 'А & Б'))
+  );
+  cases.push(
+    withPart(parts, 'ppt/slides/slide1.xml', s1.replace('Абзац текста', 'А < Б'))
+  );
+
+  for (const mutated of cases) {
+    const res = validatePptx(makeZip(mutated));
+    assert.equal(res.ok, false, `expected failure: ${res.ok}`);
+    assert.equal(typeof res.reason, 'string');
+  }
+});
+
+test('validatePptx: rejects broken rels, external targets, notes links and forbidden elements', () => {
+  const plan = planOf([
+    {
+      kind: 'content',
+      title: 'С заметками',
+      notes: 'Заметки',
+      blocks: [{ type: 'paragraph', text: 'Абзац' }],
+    },
+    { kind: 'content', title: 'Без заметок', blocks: [] },
+  ]);
+  const parts = validParts(plan);
+  assert.deepEqual(validatePptx(buildPptx(plan)), { ok: true });
+  const cases = [];
+
+  const s1Rels = xmlText(parts, 'ppt/slides/_rels/slide1.xml.rels');
+  cases.push(
+    withPart(
+      parts,
+      'ppt/slides/_rels/slide1.xml.rels',
+      s1Rels.replace('../slideLayouts/slideLayout1.xml', '../slideLayouts/slideLayout9.xml')
+    )
+  );
+  cases.push(
+    withPart(
+      parts,
+      'ppt/slides/_rels/slide1.xml.rels',
+      s1Rels.replace('/relationships/slideLayout', '/relationships/theme')
+    )
+  );
+  const presRels = xmlText(parts, 'ppt/_rels/presentation.xml.rels');
+  cases.push(
+    withPart(
+      parts,
+      'ppt/_rels/presentation.xml.rels',
+      presRels.replace(
+        '</Relationships>',
+        '<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="https://example.com" TargetMode="External"/></Relationships>'
+      )
+    )
+  );
+  const pres = xmlText(parts, 'ppt/presentation.xml');
+  cases.push(
+    withPart(
+      parts,
+      'ppt/presentation.xml',
+      pres.replace(
+        '</p:sldIdLst>',
+        '<p:sldId id="299" r:id="rId97"/></p:sldIdLst>'
+      )
+    )
+  );
+  const nsRels = xmlText(parts, 'ppt/notesSlides/_rels/notesSlide1.xml.rels');
+  cases.push(
+    withPart(
+      parts,
+      'ppt/notesSlides/_rels/notesSlide1.xml.rels',
+      nsRels.replace(/<Relationship [^>]*notesMaster[^>]*\/>/, '')
+    )
+  );
+  cases.push(
+    withPart(
+      parts,
+      'ppt/notesSlides/_rels/notesSlide1.xml.rels',
+      nsRels.replace(/<Relationship [^>]*relationships\/slide"[^>]*\/>/, '')
+    )
+  );
+  {
+    let noMaster = withoutPart(parts, 'ppt/notesMasters/notesMaster1.xml');
+    noMaster = withoutPart(noMaster, 'ppt/notesMasters/_rels/notesMaster1.xml.rels');
+    noMaster = withPart(
+      noMaster,
+      'ppt/presentation.xml',
+      pres.replace(/<p:notesMasterIdLst>[\s\S]*?<\/p:notesMasterIdLst>/, '')
+    );
+    noMaster = withPart(
+      noMaster,
+      'ppt/_rels/presentation.xml.rels',
+      presRels.replace(/<Relationship [^>]*notesMaster[^>]*\/>/, '')
+    );
+    cases.push(noMaster);
+  }
+  {
+    const s1 = slideXml(parts, 1);
+    cases.push(
+      withPart(
+        parts,
+        'ppt/slides/slide1.xml',
+        s1.replace('</p:sp>', '<a:hlinkClick r:id="rId1"/></p:sp>')
+      )
+    );
+    cases.push(
+      withPart(parts, 'ppt/slides/slide1.xml', s1.replace('</p:sp>', '<p:oleObj/></p:sp>'))
+    );
+  }
+
+  for (const mutated of cases) {
+    const res = validatePptx(makeZip(mutated));
+    assert.equal(res.ok, false, 'expected failure');
+    assert.equal(typeof res.reason, 'string');
+  }
+});
+
+test('writePptxAtomic: writes file and leaves no temp files', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pptx-atomic-'));
+  try {
+    const out = path.join(dir, 'deck.pptx');
+    const buf = buildPptx(minimalPlan());
+    writePptxAtomic(out, buf);
+    assert.deepEqual(fs.readFileSync(out), buf);
+    assert.deepEqual(fs.readdirSync(dir), ['deck.pptx']);
+
+    const buf2 = buildPptx(allBlocksPlan());
+    writePptxAtomic(out, buf2);
+    assert.deepEqual(fs.readFileSync(out), buf2);
+    assert.deepEqual(fs.readdirSync(dir), ['deck.pptx']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('writePptxAtomic: directory target fails, preserves target and removes temp', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pptx-atomic-dir-'));
+  try {
+    const buf = buildPptx(minimalPlan());
+    const dirTarget = path.join(root, 'target.pptx');
+    fs.mkdirSync(dirTarget);
+    assert.throws(() => writePptxAtomic(dirTarget, buf));
+    assert.equal(fs.statSync(dirTarget).isDirectory(), true);
+    assert.deepEqual(
+      fs.readdirSync(root).filter((n) => n.startsWith('target.pptx.tmp-')),
+      []
+    );
+
+    const ro = path.join(root, 'ro');
+    fs.mkdirSync(ro);
+    const target = path.join(ro, 'deck.pptx');
+    const original = Buffer.from('original-bytes');
+    fs.writeFileSync(target, original);
+    fs.chmodSync(ro, 0o555);
+    try {
+      assert.throws(() => writePptxAtomic(target, buf));
+      assert.deepEqual(fs.readFileSync(target), original);
+      assert.deepEqual(fs.readdirSync(ro), ['deck.pptx']);
+    } finally {
+      fs.chmodSync(ro, 0o755);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
