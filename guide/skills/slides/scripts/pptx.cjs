@@ -1638,7 +1638,19 @@ function buildPresentationParts(plan) {
 // Slide layout
 
 function scaledSz(base, scale) {
-  return Math.max(MIN_FONT_SZ, Math.round(base * scale));
+  return Math.max(1, Math.round(base * scale));
+}
+
+function scaledLen(base, scale) {
+  return Math.max(1, Math.round(base * scale));
+}
+
+function scaledPad(base, scale) {
+  return Math.max(0, Math.round(base * scale));
+}
+
+function gapFor(scale) {
+  return Math.max(0, Math.round(GAP * scale));
 }
 
 function lineHeightFor(sz) {
@@ -1662,11 +1674,25 @@ function textHeight(text, width, sz, pad) {
   return countLines(text, width, sz) * lineHeightFor(sz) + pad;
 }
 
+function truncateTextToFit(text, width, sz, pad, maxHeight) {
+  if (textHeight(text, width, sz, pad) <= maxHeight) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = `${text.slice(0, mid).trimEnd()}…`;
+    if (textHeight(candidate, width, sz, pad) <= maxHeight) lo = mid;
+    else hi = mid - 1;
+  }
+  const head = text.slice(0, lo).trimEnd();
+  return head === '' ? '…' : `${head}…`;
+}
+
 function makeTextItem(text, baseSz, color, bold) {
   return {
     height(scale, width) {
       const sz = scaledSz(baseSz, scale);
-      return textHeight(text, Math.max(1, width - 2 * TEXT_INSET_X), sz, 60960);
+      return textHeight(text, Math.max(1, width - 2 * TEXT_INSET_X), sz, scaledPad(60960, scale));
     },
     emit(x, y, w, h, scale, out) {
       const sz = scaledSz(baseSz, scale);
@@ -1687,23 +1713,25 @@ function makeStatsItems(block, width) {
   for (let i = 0; i < items.length; i += 4) rows.push(items.slice(i, i + 4));
   return rows.map((row) => ({
     height(scale, w) {
-      const gap = GAP;
+      const gap = gapFor(scale);
       const cardW = Math.floor((w - gap * (row.length - 1)) / row.length);
       const innerW = Math.max(1, cardW - 2 * TEXT_INSET_X);
       const valueSz = scaledSz(2400, scale);
       const labelSz = scaledSz(1600, scale);
+      const pad = scaledPad(45720, scale);
+      const extra = scaledLen(182880, scale);
       let maxH = 0;
       for (const item of row) {
         const h =
-          textHeight(item.value, innerW, valueSz, 45720) +
-          textHeight(item.label, innerW, labelSz, 45720) +
-          182880;
+          textHeight(item.value, innerW, valueSz, pad) +
+          textHeight(item.label, innerW, labelSz, pad) +
+          extra;
         if (h > maxH) maxH = h;
       }
       return maxH;
     },
     emit(x, y, w, h, scale, out) {
-      const gap = GAP;
+      const gap = gapFor(scale);
       const cardW = Math.floor((w - gap * (row.length - 1)) / row.length);
       row.forEach((item, idx) => {
         out.push({
@@ -1727,16 +1755,23 @@ function makeBarsItems(block) {
   return block.items.map((item) => ({
     height(scale, w) {
       const sz = scaledSz(1400, scale);
+      const pad = scaledPad(45720, scale);
       const labelW = Math.floor(w * 0.3);
-      return Math.max(365760, textHeight(item.label, Math.max(1, labelW - 2 * TEXT_INSET_X), sz, 45720));
+      const valueW = Math.floor(w * 0.14);
+      return Math.max(
+        scaledLen(365760, scale),
+        textHeight(item.label, Math.max(1, labelW - 2 * TEXT_INSET_X), sz, pad),
+        textHeight(item.value, Math.max(1, valueW - 2 * TEXT_INSET_X), sz, pad)
+      );
     },
     emit(x, y, w, h, scale, out) {
       const sz = scaledSz(1400, scale);
       const labelW = Math.floor(w * 0.3);
       const valueW = Math.floor(w * 0.14);
-      const trackX = x + labelW + GAP / 2;
+      const halfGap = Math.floor(GAP / 2);
+      const trackX = x + labelW + halfGap;
       const trackW = Math.max(0, w - labelW - valueW - GAP);
-      const trackH = Math.max(1, Math.min(h, 182880));
+      const trackH = Math.max(1, Math.min(h, scaledLen(182880, scale)));
       const trackY = y + Math.floor((h - trackH) / 2);
       out.push({ x, y, cx: labelW, cy: h, paras: [{ runs: [{ text: item.label, sz, color: PALETTE.text }] }] });
       out.push({ x: trackX, y: trackY, cx: trackW, cy: trackH, fill: PALETTE.border });
@@ -1754,16 +1789,31 @@ function makeBarsItems(block) {
 }
 
 function makeStepsItems(block) {
-  const badge = 457200;
   return block.items.map((item) => ({
     height(scale, w) {
       const sz = scaledSz(1600, scale);
-      const textW = Math.max(1, w - badge - GAP - 2 * TEXT_INSET_X);
-      return Math.max(badge, textHeight(item.text, textW, sz, 60960));
+      const badge = scaledLen(457200, scale);
+      const gap = gapFor(scale);
+      const pad = scaledPad(60960, scale);
+      const textW = Math.max(1, w - badge - gap - 2 * TEXT_INSET_X);
+      const numW = Math.max(1, badge - 2 * TEXT_INSET_X);
+      return Math.max(
+        badge,
+        textHeight(item.text, textW, sz, pad),
+        textHeight(item.num, numW, sz, pad)
+      );
     },
     emit(x, y, w, h, scale, out) {
       const sz = scaledSz(1600, scale);
-      const badgeH = Math.max(1, Math.min(badge, h));
+      const badgeBase = scaledLen(457200, scale);
+      const gap = gapFor(scale);
+      const numNeed = textHeight(
+        item.num,
+        Math.max(1, badgeBase - 2 * TEXT_INSET_X),
+        sz,
+        scaledPad(60960, scale)
+      );
+      const badgeH = Math.max(1, Math.min(h, Math.max(badgeBase, numNeed)));
       out.push({
         x,
         y: y + Math.floor((h - badgeH) / 2),
@@ -1774,8 +1824,8 @@ function makeStepsItems(block) {
         anchor: 'ctr',
         paras: [{ align: 'ctr', runs: [{ text: item.num, sz, b: true, color: PALETTE.white }] }],
       });
-      const textX = x + badge + GAP;
-      const textW = Math.max(0, w - badge - GAP);
+      const textX = x + badgeBase + gap;
+      const textW = Math.max(0, w - badgeBase - gap);
       out.push({ x: textX, y, cx: textW, cy: h, paras: [{ runs: [{ text: item.text, sz, color: PALETTE.text }] }] });
     },
   }));
@@ -1784,11 +1834,13 @@ function makeStepsItems(block) {
 function prosConsColumnHeight(column, width, scale) {
   const titleSz = scaledSz(1800, scale);
   const itemSz = scaledSz(1600, scale);
-  let h = textHeight(column.title, Math.max(1, width - 2 * TEXT_INSET_X), titleSz, 45720);
+  const pad = scaledPad(45720, scale);
+  const innerW = Math.max(1, width - 2 * TEXT_INSET_X);
+  let h = textHeight(column.title, innerW, titleSz, pad);
   for (const item of column.items) {
-    h += textHeight(`• ${item}`, Math.max(1, width - 2 * TEXT_INSET_X), itemSz, 45720);
+    h += textHeight(`• ${item}`, innerW, itemSz, pad);
   }
-  return h + 91440;
+  return h + scaledLen(91440, scale);
 }
 
 function makeProsCons(block) {
@@ -1828,7 +1880,10 @@ function makeVisual(block) {
   return {
     height(scale, w) {
       const sz = scaledSz(1800, scale);
-      return Math.max(914400, textHeight(block.label, Math.max(1, w - 2 * 182880), sz, 182880));
+      return Math.max(
+        scaledLen(914400, scale),
+        textHeight(block.label, Math.max(1, w - 2 * 182880), sz, scaledPad(182880, scale))
+      );
     },
     emit(x, y, w, h, scale, out) {
       out.push({
@@ -1892,57 +1947,65 @@ function buildSlideShapes(slide) {
 
   const hasNote = typeof slide.note === 'string' && slide.note !== '';
   const noteSz = 1100;
-  const noteH = hasNote
-    ? textHeight(slide.note, Math.max(1, CONTENT_W - 2 * TEXT_INSET_X), noteSz, 60960)
-    : 0;
+  const noteInnerW = Math.max(1, CONTENT_W - 2 * TEXT_INSET_X);
+  const usableH = SLIDE_H - 2 * MARGIN_Y;
+  const maxNoteH = Math.floor(usableH * 0.4);
+  let noteText = hasNote ? slide.note : '';
+  let noteH = 0;
+  if (hasNote) {
+    noteText = truncateTextToFit(noteText, noteInnerW, noteSz, 60960, maxNoteH);
+    noteH = textHeight(noteText, noteInnerW, noteSz, 60960);
+    if (noteH > maxNoteH) noteH = maxNoteH;
+  }
   const bottom = SLIDE_H - MARGIN_Y;
   const noteY = hasNote ? bottom - noteH : bottom;
   const blocksBottom = hasNote ? noteY - GAP : bottom;
   const available = Math.max(0, blocksBottom - MARGIN_Y);
 
-  const measureAll = (scale) => {
+  const measureAt = (scale) => {
+    const heights = items.map((item) => Math.max(0, Math.round(item.height(scale, CONTENT_W))));
     let total = 0;
-    for (const item of items) total += item.height(scale, CONTENT_W);
-    if (items.length > 1) total += GAP * (items.length - 1);
-    return total;
+    for (const h of heights) total += h;
+    const gap = gapFor(scale);
+    if (items.length > 1) total += gap * (items.length - 1);
+    return { total, heights, gap };
   };
 
-  let scale = MIN_FONT_SZ / 2800;
-  for (let s = 20; s >= 10; s -= 1) {
-    const candidate = s / 20;
-    if (measureAll(candidate) <= available) {
-      scale = candidate;
-      break;
+  let scale = 1;
+  let measured = measureAt(1);
+  if (measured.total > available) {
+    let lo = 1 / 2800;
+    let hi = 1;
+    if (measureAt(lo).total > available) {
+      scale = lo;
+    } else {
+      for (let iter = 0; iter < 60; iter += 1) {
+        const mid = (lo + hi) / 2;
+        if (measureAt(mid).total <= available) lo = mid;
+        else hi = mid;
+      }
+      scale = lo;
     }
-  }
-  const fitted = measureAll(scale) <= available;
-  const minScale = MIN_FONT_SZ / 2800;
-  const rawHeights = items.map((item) => item.height(fitted ? scale : minScale, CONTENT_W));
-  let heights = rawHeights;
-  const rawTotal = rawHeights.reduce((a, b) => a + b, 0) + GAP * Math.max(0, items.length - 1);
-  if (!fitted && rawTotal > available) {
-    const factor = rawTotal > 0 ? available / rawTotal : 0;
-    heights = rawHeights.map((h) => Math.max(1, Math.floor(h * factor)));
-    scale = minScale;
+    measured = measureAt(scale);
   }
 
   let y = MARGIN_Y;
-  const gapScaled = fitted ? GAP : Math.max(1, Math.floor(GAP * (rawTotal > 0 ? available / rawTotal : 0)));
   for (let idx = 0; idx < items.length; idx += 1) {
-    let h = heights[idx];
-    if (y + h > blocksBottom) h = Math.max(0, blocksBottom - y);
+    const h = measured.heights[idx];
+    if (h <= 0) continue;
+    if (y + h > blocksBottom) continue;
     items[idx].emit(MARGIN_X, y, CONTENT_W, h, scale, shapes);
-    y += h + gapScaled;
-    if (y > blocksBottom) y = blocksBottom;
+    y += h + measured.gap;
+    if (y >= blocksBottom) y = blocksBottom;
   }
 
-  if (hasNote) {
+  if (hasNote && noteH > 0) {
     shapes.push({
       x: MARGIN_X,
       y: noteY,
       cx: CONTENT_W,
       cy: noteH,
-      paras: [{ runs: [{ text: slide.note, sz: noteSz, color: PALETTE.muted }] }],
+      paras: [{ runs: [{ text: noteText, sz: noteSz, color: PALETTE.muted }] }],
     });
   }
   return shapes;
@@ -1963,7 +2026,7 @@ function renderShape(shape, id) {
   }
   spPr += '</p:spPr>';
   parts.push(spPr);
-  let bodyPr = `<a:bodyPr wrap="square" lIns="${TEXT_INSET_X}" tIns="45720" rIns="${TEXT_INSET_X}" bIns="45720"`;
+  let bodyPr = `<a:bodyPr wrap="square" lIns="${TEXT_INSET_X}" tIns="30480" rIns="${TEXT_INSET_X}" bIns="30480"`;
   if (shape.anchor) bodyPr += ` anchor="${shape.anchor}"`;
   bodyPr += '/>';
   parts.push(`<p:txBody>${bodyPr}<a:lstStyle/>`);
@@ -1986,7 +2049,15 @@ function renderShape(shape, id) {
 }
 
 function buildSlideXml(slide) {
-  const shapes = buildSlideShapes(slide);
+  const shapes = buildSlideShapes(slide).filter(
+    (shape) =>
+      shape.cx > 0 &&
+      shape.cy > 0 &&
+      shape.x >= 0 &&
+      shape.y >= 0 &&
+      shape.x + shape.cx <= SLIDE_W &&
+      shape.y + shape.cy <= SLIDE_H
+  );
   let shapeXml = '';
   for (let i = 0; i < shapes.length; i += 1) {
     shapeXml += renderShape(shapes[i], i + 2);

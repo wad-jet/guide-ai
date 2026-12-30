@@ -172,6 +172,43 @@ function withoutPart(parts, name) {
   return next;
 }
 
+const SLIDE_W = 12192000;
+const SLIDE_H = 6858000;
+
+function slideShapesFromXml(xml) {
+  const shapes = [];
+  const re = /<p:sp>([\s\S]*?)<\/p:sp>/g;
+  let match = re.exec(xml);
+  while (match) {
+    const body = match[1];
+    const box = /<a:off x="(-?\d+)" y="(-?\d+)"\/><a:ext cx="(-?\d+)" cy="(-?\d+)"\/>/.exec(body);
+    if (box) {
+      const texts = [...body.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)].map((m) => m[1]);
+      shapes.push({
+        x: Number(box[1]),
+        y: Number(box[2]),
+        cx: Number(box[3]),
+        cy: Number(box[4]),
+        texts,
+      });
+    }
+    match = re.exec(xml);
+  }
+  return shapes;
+}
+
+function assertShapesInBounds(shapes) {
+  assert.ok(shapes.length > 0, 'slide must emit shapes');
+  for (const shape of shapes) {
+    assert.ok(shape.x >= 0, `x >= 0 (${shape.x})`);
+    assert.ok(shape.y >= 0, `y >= 0 (${shape.y})`);
+    assert.ok(shape.cx > 0, `cx > 0 (${shape.cx})`);
+    assert.ok(shape.cy > 0, `cy > 0 (${shape.cy})`);
+    assert.ok(shape.x + shape.cx <= SLIDE_W, `x+cx <= ${SLIDE_W} (${shape.x + shape.cx})`);
+    assert.ok(shape.y + shape.cy <= SLIDE_H, `y+cy <= ${SLIDE_H} (${shape.y + shape.cy})`);
+  }
+}
+
 const SUFFIX = ' … (сокращено)';
 
 function planOf(slides) {
@@ -1283,5 +1320,97 @@ test('writePptxAtomic: directory target fails, preserves target and removes temp
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildPptx: long note (6000 chars) stays in bottom zone within bounds', () => {
+  const noteText = `Длинная сноска ${'а'.repeat(6000)}`.slice(0, 6000);
+  const plan = {
+    version: 1,
+    slides: [
+      {
+        kind: 'content',
+        title: 'Заголовок',
+        lead: 'Лид',
+        note: noteText,
+        blocks: [{ type: 'paragraph', text: 'Абзац' }],
+      },
+    ],
+  };
+  assert.equal(validatePlan(plan).ok, true);
+  const buf = buildPptx(plan);
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  const shapes = slideShapesFromXml(slideXml(validParts(plan), 1));
+  assertShapesInBounds(shapes);
+  const noteIdx = shapes.findIndex((s) => s.texts.some((t) => t.startsWith('Длинная сноска')));
+  assert.notEqual(noteIdx, -1, 'note shape must be present');
+  const note = shapes[noteIdx];
+  assert.ok(note.y >= 457200, `note y must respect top margin (${note.y})`);
+  assert.ok(note.y + note.cy <= SLIDE_H, 'note must end within slide');
+  for (let i = 0; i < shapes.length; i += 1) {
+    if (i === noteIdx) continue;
+    assert.ok(shapes[i].y < note.y, `shape ${i} y ${shapes[i].y} must be above note y ${note.y}`);
+  }
+});
+
+test('buildPptx: maximum length note (16000 chars) stays within bounds', () => {
+  const noteText = 'Сноска ' + 'б'.repeat(16000 - 'Сноска '.length);
+  assert.equal(noteText.length, 16000);
+  const plan = {
+    version: 1,
+    slides: [
+      {
+        kind: 'group-intro',
+        title: 'Разделитель',
+        note: noteText,
+        blocks: [{ type: 'bullets', ordered: false, items: ['Пункт'] }],
+      },
+    ],
+  };
+  assert.equal(validatePlan(plan).ok, true);
+  const buf = buildPptx(plan);
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  const shapes = slideShapesFromXml(slideXml(validParts(plan), 1));
+  assertShapesInBounds(shapes);
+  const noteIdx = shapes.findIndex((s) => s.texts.some((t) => t.startsWith('Сноска')));
+  assert.notEqual(noteIdx, -1, 'note shape must be present');
+  const note = shapes[noteIdx];
+  assert.ok(note.y >= 457200, `note y must respect top margin (${note.y})`);
+  assert.ok(note.y + note.cy <= SLIDE_H, 'note must end within slide');
+  for (let i = 0; i < shapes.length; i += 1) {
+    if (i === noteIdx) continue;
+    assert.ok(shapes[i].y < note.y, `shape ${i} y ${shapes[i].y} must be above note y ${note.y}`);
+  }
+});
+
+test('buildPptx: long paragraph and bullets stay within bounds without zero-height shapes', () => {
+  const plan = {
+    version: 1,
+    slides: [
+      {
+        kind: 'content',
+        title: 'Длинный текст',
+        note: 'Короткая сноска',
+        blocks: [
+          { type: 'paragraph', text: 'в'.repeat(6000) },
+          {
+            type: 'bullets',
+            ordered: false,
+            items: Array.from({ length: 20 }, (_, i) => `Пункт ${i} ${'г'.repeat(500)}`),
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(validatePlan(plan).ok, true);
+  const buf = buildPptx(plan);
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  const shapes = slideShapesFromXml(slideXml(validParts(plan), 1));
+  assertShapesInBounds(shapes);
+  for (const shape of shapes) {
+    if (shape.texts.length > 0) {
+      assert.ok(shape.cy > 0, `text shape must not have cy <= 0 (${shape.cy})`);
+      assert.ok(shape.texts.some((t) => t.trim() !== ''), 'text shape must not be empty');
+    }
   }
 });
