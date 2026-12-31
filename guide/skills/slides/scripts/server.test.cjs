@@ -718,6 +718,13 @@ if (args[0] === 'run') {
       process.exit(0);
     }
 
+    const exportDelayRaw = readControl('export.delay');
+    const exportDelay = Number(exportDelayRaw);
+    if (exportDelayRaw !== '' && Number.isFinite(exportDelay) && exportDelay > 0) {
+      const sab = new SharedArrayBuffer(4);
+      Atomics.wait(new Int32Array(sab), 0, 0, exportDelay);
+    }
+
     if (exportEdit) {
       if (exportEdit === 'bad-json') {
         fs.writeFileSync(exportPlanFile, '{broken');
@@ -4177,6 +4184,439 @@ test('GET /pptx: downloads built pptx with required headers and errors', async (
       error: 'Презентация ещё не собрана',
       code: 'NOT_FOUND',
     });
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('POST /pptx: second export and generation rejected with BUSY during export', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(ws, 'export.delay', '400');
+  const srv = spawnQaServer(ws);
+  try {
+    const { json } = await srv.waitStarted();
+    const port = json.port;
+    const first = postJson(port, '/api/sessions/a/pptx', {});
+    first.catch(() => {});
+    assert.ok(
+      await pollUntil(() => fs.existsSync(path.join(ws.stateDir, 'run.pid')), 3000, 10),
+      'fake export did not start'
+    );
+    const secondPptx = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(secondPptx.status, 409);
+    assert.deepEqual(JSON.parse(secondPptx.body), {
+      error: 'Уже идёт экспорт или генерация слайдов — дождитесь завершения',
+      code: 'BUSY',
+    });
+    const secondSlides = await postJson(port, '/api/sessions/a/slides', {});
+    assert.equal(secondSlides.status, 409);
+    assert.deepEqual(JSON.parse(secondSlides.body), {
+      error: 'Уже идёт генерация слайдов — дождитесь завершения',
+      code: 'BUSY',
+    });
+    const firstRes = await first;
+    assert.equal(firstRes.status, 200);
+    assert.deepEqual(JSON.parse(firstRes.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: false,
+    });
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('POST /pptx: SESSION_BUSY on active session and on active chat question', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  fs.writeFileSync(
+    path.join(ws.stateDir, 'active.json'),
+    JSON.stringify({ a: { type: 'running' } })
+  );
+  const srv = spawnQaServer(ws);
+  try {
+    const { json } = await srv.waitStarted();
+    const port = json.port;
+    const active = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(active.status, 409);
+    assert.deepEqual(JSON.parse(active.body), {
+      error: 'Сессия занята другим запросом — повторите после завершения',
+      code: 'SESSION_BUSY',
+    });
+    assert.equal(fs.existsSync(path.join(ws.stateDir, 'run.log')), false);
+    assert.equal(
+      fs.existsSync(path.join(ws.slidesDir, 'a.pptx.plan.json')),
+      false,
+      'plan must not be written when session is active'
+    );
+
+    fs.writeFileSync(path.join(ws.stateDir, 'active.json'), JSON.stringify({}));
+    const free = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(free.status, 200);
+    assert.deepEqual(JSON.parse(free.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: false,
+    });
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+
+  const wsChat = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(wsChat, 'delay', '400');
+  const srvChat = spawnQaServer(wsChat);
+  try {
+    const { json } = await srvChat.waitStarted();
+    const port = json.port;
+    const asked = await postJson(port, '/api/sessions/a/questions', {
+      text: 'Проверка',
+      scope: 'deck',
+    });
+    assert.equal(asked.status, 202);
+    await waitForServerState(port, 'a', (s) => Boolean(s.running));
+    const busy = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(busy.status, 409);
+    assert.deepEqual(JSON.parse(busy.body), {
+      error: 'Сессия занята другим запросом — повторите после завершения',
+      code: 'SESSION_BUSY',
+    });
+    await waitForServerState(port, 'a', (s) => !s.running);
+    setControl(wsChat, 'delay', '0');
+    const free = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(free.status, 200);
+    assert.deepEqual(JSON.parse(free.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: false,
+    });
+  } finally {
+    if (!srvChat.exitInfo) await srvChat.kill();
+  }
+});
+
+test('POST /pptx: chat question and undo-slide rejected with SESSION_BUSY during export', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(ws, 'export.delay', '400');
+  const srv = spawnQaServer(ws);
+  try {
+    const { json } = await srv.waitStarted();
+    const port = json.port;
+    const pending = postJson(port, '/api/sessions/a/pptx', {});
+    pending.catch(() => {});
+    assert.ok(
+      await pollUntil(() => fs.existsSync(path.join(ws.stateDir, 'run.pid')), 3000, 10),
+      'fake export did not start'
+    );
+    const asked = await postJson(port, '/api/sessions/a/questions', {
+      text: 'x',
+      scope: 'deck',
+    });
+    assert.equal(asked.status, 409);
+    assert.deepEqual(JSON.parse(asked.body), {
+      error: 'Сессия занята другим запросом — повторите после завершения',
+      code: 'SESSION_BUSY',
+    });
+    const undone = await postJson(port, '/api/sessions/a/undo-slide', {});
+    assert.equal(undone.status, 409);
+    assert.deepEqual(JSON.parse(undone.body), {
+      error: 'Сессия занята другим запросом — повторите после завершения',
+      code: 'SESSION_BUSY',
+    });
+    await waitForServerState(port, 'a', (s) => s.session.busy === true);
+    const res = await pending;
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: false,
+    });
+    await waitForServerState(port, 'a', (s) => s.session.busy === false);
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('export: timeout kills child, waits for active-map release and falls back', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(ws, 'export.mode', 'hang');
+  const srv = spawnQaServer(ws, {
+    env: {
+      SLIDES_EXPORT_TIMEOUT_MS: '120',
+      FAKE_ACTIVE_TTL_MS: '180',
+    },
+  });
+  try {
+    const { json } = await srv.waitStarted();
+    const port = json.port;
+    const res = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: true,
+    });
+    const buf = fs.readFileSync(path.join(ws.slidesDir, 'a.pptx'));
+    assert.ok(pptx.validatePptx(buf).ok, 'fallback pptx must be valid');
+    assert.ok(readZipEntry(buf, 'ppt/slides/slide1.xml').includes('Итоги 2026'));
+    const pid = Number(
+      fs.readFileSync(path.join(ws.stateDir, 'run.pid'), 'utf8').trim()
+    );
+    assert.ok(
+      await pollUntil(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        },
+        1000,
+        20
+      ),
+      'timed out export child must be killed'
+    );
+    assert.throws(() => process.kill(pid, 0));
+    assert.ok(
+      await pollUntil(
+        () => srv.stderr.includes('export fallback deck=a reason=ai_timeout'),
+        1000,
+        10
+      ),
+      `missing timeout fallback log; stderr=${srv.stderr}`
+    );
+    assert.ok(!srv.stderr.includes('FAKE_RAW_STDERR'));
+
+    setControl(ws, 'export.mode', 'error');
+    const second = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(second.status, 200);
+    assert.deepEqual(JSON.parse(second.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: true,
+    });
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('export: buffer overflow kills child and falls back without leaking output', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(ws, 'export.mode', 'spam');
+  const srv = spawnQaServer(ws, {
+    env: { FAKE_ACTIVE_TTL_MS: '60' },
+  });
+  try {
+    const { json } = await srv.waitStarted();
+    const res = await postJson(json.port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: true,
+    });
+    const buf = fs.readFileSync(path.join(ws.slidesDir, 'a.pptx'));
+    assert.ok(pptx.validatePptx(buf).ok, 'fallback pptx must be valid');
+    const pid = Number(
+      fs.readFileSync(path.join(ws.stateDir, 'run.pid'), 'utf8').trim()
+    );
+    assert.ok(
+      await pollUntil(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        },
+        1000,
+        20
+      ),
+      'overflowing export child must be killed'
+    );
+    assert.ok(
+      await pollUntil(
+        () => srv.stderr.includes('export fallback deck=a reason=ai_buffer'),
+        1000,
+        10
+      ),
+      `missing buffer fallback log; stderr=${srv.stderr}`
+    );
+    assert.ok(!srv.stderr.includes('XXXX'), `stderr leaked output: ${srv.stderr}`);
+    assert.deepEqual(
+      fs.readdirSync(ws.slidesDir).filter((name) => name.includes('.tmp-')),
+      []
+    );
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('export: 2000ms cap on active-map wait and documented SESSION_BUSY window', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(ws, 'export.mode', 'hang');
+  const srv = spawnQaServer(ws, {
+    env: {
+      FAKE_ACTIVE_TTL_MS: '10000',
+      SLIDES_EXPORT_ACTIVE_RELEASE_WAIT_MS: '100',
+      SLIDES_EXPORT_TIMEOUT_MS: '100',
+    },
+  });
+  try {
+    const { json } = await srv.waitStarted();
+    const port = json.port;
+    const startedAt = Date.now();
+    const first = await postJson(port, '/api/sessions/a/pptx', {});
+    const elapsed = Date.now() - startedAt;
+    assert.equal(first.status, 200);
+    assert.deepEqual(JSON.parse(first.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: true,
+    });
+    assert.ok(elapsed >= 100, `export took ${elapsed}ms, expected >= 100ms`);
+    assert.ok(elapsed < 1500, `export took ${elapsed}ms, expected < 1500ms`);
+
+    const second = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(second.status, 409);
+    assert.deepEqual(JSON.parse(second.body), {
+      error: 'Сессия занята другим запросом — повторите после завершения',
+      code: 'SESSION_BUSY',
+    });
+
+    fs.writeFileSync(path.join(ws.stateDir, 'active.json'), JSON.stringify({}));
+    setControl(ws, 'export.mode', 'error');
+    const third = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(third.status, 200);
+    assert.deepEqual(JSON.parse(third.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: true,
+    });
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('export: idle timer does not stop server during export', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(ws, 'export.delay', '300');
+  const srv = spawnQaServer(ws, {
+    env: { SLIDES_IDLE_TIMEOUT_MS: '80', SLIDES_IDLE_CHECK_MS: '20' },
+  });
+  try {
+    const { json } = await srv.waitStarted();
+    const port = json.port;
+    const pending = postJson(port, '/api/sessions/a/pptx', {});
+    pending.catch(() => {});
+    assert.ok(
+      await pollUntil(() => fs.existsSync(path.join(ws.stateDir, 'run.pid')), 3000, 10),
+      'fake export did not start'
+    );
+    await sleep(150);
+    const during = await httpRequest(port, '/api/sessions/a/state');
+    assert.equal(during.status, 200);
+    assert.equal(srv.exitInfo, null, 'server shut down while export active');
+    const res = await pending;
+    const after = await httpRequest(port, '/api/sessions/a/state');
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: false,
+    });
+    assert.equal(after.status, 200);
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('export: shutdown kills export child and leaves no temp files', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(ws, 'export.delay', '2000');
+  const srv = spawnQaServer(ws);
+  let pid = null;
+  try {
+    const { json } = await srv.waitStarted();
+    const pending = postJson(json.port, '/api/sessions/a/pptx', {});
+    pending.catch(() => {});
+    assert.ok(
+      await pollUntil(() => fs.existsSync(path.join(ws.stateDir, 'run.pid')), 3000, 10),
+      'fake export did not start'
+    );
+    pid = Number(fs.readFileSync(path.join(ws.stateDir, 'run.pid'), 'utf8').trim());
+    srv.kill();
+    await srv.exited;
+    assert.ok(
+      await pollUntil(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        },
+        1000,
+        20
+      ),
+      'export child must be killed on shutdown'
+    );
+    assert.deepEqual(
+      fs.readdirSync(ws.slidesDir).filter((name) => name.includes('.tmp-')),
+      []
+    );
+    assert.equal(
+      fs.existsSync(path.join(ws.slidesDir, 'a.pptx.plan.json')),
+      true,
+      'plan must be written before AI starts'
+    );
+    assert.equal(
+      fs.existsSync(path.join(ws.slidesDir, 'a.pptx')),
+      false,
+      'pptx must not be built while AI is delayed'
+    );
+  } finally {
+    if (pid !== null) {
+      try {
+        process.kill(pid, 0);
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // already dead
+      }
+    }
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('export: late child events after kill do not break server', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(ws, 'export.mode', 'hang');
+  const srv = spawnQaServer(ws, {
+    env: { SLIDES_EXPORT_TIMEOUT_MS: '100', FAKE_ACTIVE_TTL_MS: '50' },
+  });
+  try {
+    const { json } = await srv.waitStarted();
+    const port = json.port;
+    const res = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: true,
+    });
+    const state = await httpRequest(port, '/api/sessions/a/state');
+    assert.equal(state.status, 200);
+    setControl(ws, 'export.mode', 'error');
+    const second = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(second.status, 200);
+    assert.deepEqual(JSON.parse(second.body), {
+      ok: true,
+      session_id: 'a',
+      fallback: true,
+    });
+    assert.ok(!srv.stderr.includes('UnhandledPromiseRejection'));
+    assert.equal(srv.exitInfo, null);
   } finally {
     if (!srv.exitInfo) await srv.kill();
   }

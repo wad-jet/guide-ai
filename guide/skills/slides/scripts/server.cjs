@@ -675,6 +675,23 @@ async function isSessionActive(state, sessionId) {
   return Object.prototype.hasOwnProperty.call(data, sessionId);
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForExportRelease(state, sessionId) {
+  const requested = parsePositiveNumberEnv(
+    'SLIDES_EXPORT_ACTIVE_RELEASE_WAIT_MS',
+    EXPORT_ACTIVE_RELEASE_WAIT_MS
+  );
+  const limitMs = Math.min(requested, EXPORT_ACTIVE_RELEASE_WAIT_MS);
+  const deadline = Date.now() + limitMs;
+  while (Date.now() < deadline) {
+    if (!(await isSessionActive(state, sessionId))) return;
+    await sleep(EXPORT_ACTIVE_RELEASE_POLL_MS);
+  }
+}
+
 function hasValidDeck(deckFilePath) {
   try {
     const stat = fs.statSync(deckFilePath);
@@ -1027,6 +1044,9 @@ async function exportDeck(state, sessionId, target, html) {
       skillPath: path.join(__dirname, '..', 'SKILL.md'),
     };
     const ai = await runExportAi(state, sessionId, target, paths);
+    if (ai.reason === 'timeout' || ai.reason === 'buffer') {
+      await waitForExportRelease(state, sessionId);
+    }
 
     let accepted = draftPlan;
     let fallback = true;
@@ -1126,7 +1146,12 @@ async function handleApiRequest(req, res, state, pathname) {
       sendApiError(res, 404, 'SESSION_NOT_FOUND', generateErrorMessage('SESSION_NOT_FOUND'));
       return;
     }
-    if (state.generationBusy || state.generationChild) {
+    if (
+      state.generationBusy ||
+      state.generationChild ||
+      state.exportBusy ||
+      state.exportChild
+    ) {
       safeLog(`generate rejected deck=${id} code=BUSY`);
       sendApiError(res, 409, 'BUSY', generateErrorMessage('BUSY'));
       return;
@@ -1198,26 +1223,60 @@ async function handleApiRequest(req, res, state, pathname) {
         sendApiError(res, 404, 'SESSION_NOT_FOUND', exportErrorMessage('SESSION_NOT_FOUND'));
         return;
       }
-      const target = await resolveSessionTarget(state, id);
-      if (!target.ok) {
-        safeLog(`export failed deck=${id} code=${target.code}`);
-        sendApiError(res, target.status, target.code, exportErrorMessage(target.code));
+      if (
+        state.exportBusy ||
+        state.exportChild ||
+        state.generationBusy ||
+        state.generationChild
+      ) {
+        safeLog(`export rejected deck=${id} code=BUSY`);
+        sendApiError(res, 409, 'BUSY', exportErrorMessage('BUSY'));
         return;
       }
-      const deck = readDeckForExport(target.deckPath);
-      if (!deck.ok) {
-        safeLog(`export failed deck=${id} code=${deck.code}`);
-        sendApiError(
-          res,
-          deck.code === 'NOT_FOUND' ? 404 : 409,
-          deck.code,
-          exportErrorMessage(deck.code)
-        );
-        return;
+      state.exportBusy = true;
+      state.exportDeckId = id;
+      let result;
+      try {
+        const target = await resolveSessionTarget(state, id);
+        if (!target.ok) {
+          safeLog(`export failed deck=${id} code=${target.code}`);
+          result = {
+            ok: false,
+            status: target.status,
+            code: target.code,
+          };
+        } else {
+          const deck = readDeckForExport(target.deckPath);
+          if (!deck.ok) {
+            safeLog(`export failed deck=${id} code=${deck.code}`);
+            result = {
+              ok: false,
+              status: deck.code === 'NOT_FOUND' ? 404 : 409,
+              code: deck.code,
+            };
+          } else if (await isSessionActive(state, id)) {
+            safeLog(`export rejected deck=${id} code=SESSION_BUSY`);
+            result = { ok: false, status: 409, code: 'SESSION_BUSY' };
+          } else {
+            const qaUi = state.qa.getStateForUi(id);
+            if (qaUi && qaUi.running && qaUi.running.deck === id) {
+              safeLog(`export rejected deck=${id} code=SESSION_BUSY`);
+              result = { ok: false, status: 409, code: 'SESSION_BUSY' };
+            } else {
+              result = await exportDeck(state, id, target, deck.html);
+              if (result.ok) {
+                safeLog(`export succeeded deck=${id} fallback=${result.fallback}`);
+              }
+            }
+          }
+        }
+      } finally {
+        state.exportBusy = false;
+        state.exportDeckId = null;
+        state.exportChild = null;
       }
-      const result = await exportDeck(state, id, target, deck.html);
+      if (typeof state.touchActivity === 'function') state.touchActivity();
       if (result.ok) {
-        safeLog(`export succeeded deck=${id} fallback=${result.fallback}`);
         sendJson(res, 200, { ok: true, session_id: id, fallback: result.fallback });
       } else {
         sendApiError(res, result.status, result.code, exportErrorMessage(result.code));
@@ -1252,7 +1311,9 @@ async function handleApiRequest(req, res, state, pathname) {
       sendApiError(res, 404, 'NOT_FOUND', 'Колода не найдена');
       return;
     }
-    sendJson(res, 200, state.qa.getStateForUi(id));
+    const uiState = state.qa.getStateForUi(id);
+    if (state.exportDeckId === id) uiState.session.busy = true;
+    sendJson(res, 200, uiState);
     return;
   }
 
@@ -1267,6 +1328,10 @@ async function handleApiRequest(req, res, state, pathname) {
     if (body === null) return;
     if (!isValidDeckId(id)) {
       sendApiError(res, 404, 'NOT_FOUND', 'Колода не найдена');
+      return;
+    }
+    if (state.exportDeckId === id) {
+      sendApiError(res, 409, 'SESSION_BUSY', exportErrorMessage('SESSION_BUSY'));
       return;
     }
     const target = await resolveDeckTarget(state, id);
@@ -1316,6 +1381,10 @@ async function handleApiRequest(req, res, state, pathname) {
     if (body === null) return;
     if (!isValidDeckId(id)) {
       sendApiError(res, 404, 'NOT_FOUND', 'Колода не найдена');
+      return;
+    }
+    if (state.exportDeckId === id) {
+      sendApiError(res, 409, 'SESSION_BUSY', exportErrorMessage('SESSION_BUSY'));
       return;
     }
     const target = await resolveDeckTarget(state, id);
@@ -1924,6 +1993,10 @@ async function main() {
       killChildGroup(state.generationChild);
       state.generationChild = null;
     }
+    if (state.exportChild) {
+      killChildGroup(state.exportChild);
+      state.exportChild = null;
+    }
     if (state.qa) {
       try {
         state.qa.shutdown();
@@ -2022,6 +2095,8 @@ async function main() {
     if (state.inflightRequests > 0) return;
     if (state.generationChild) return;
     if (state.generationBusy) return;
+    if (state.exportChild) return;
+    if (state.exportBusy) return;
     if (state.qa && state.qa.getRunning()) return;
     shutdown();
   }, idleCheck);
