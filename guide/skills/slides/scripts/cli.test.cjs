@@ -1598,3 +1598,81 @@ test('static: slide-pptx agent, guide and skill export contract', () => {
     'opencode.example.json agents keys unchanged',
   );
 });
+
+test('static: pptx export docs contract', () => {
+  const exportDocPath = path.join(ROOT, 'manual_docs/how-to/export-pptx.md');
+  assert.ok(fs.existsSync(exportDocPath), 'manual_docs/how-to/export-pptx.md should exist');
+  const exportDoc = fs.readFileSync(exportDocPath, 'utf8');
+  for (const token of [
+    'Экспорт в PowerPoint',
+    '.slides/<session_id>.pptx',
+    '.slides/<session_id>.pptx.plan.json',
+    'slide-pptx',
+    'SVG',
+    'visual',
+    'заметк',
+    'notes',
+    'изображен',
+    'анимац',
+    'макрос',
+    'чернов',
+    'fallback',
+    'пересобирает',
+    'Статус',
+    'slides-qa-api.md',
+    'guide-subagents.md',
+  ]) {
+    assert.ok(exportDoc.includes(token), `export-pptx.md should include ${token}`);
+  }
+
+  const indexText = fs.readFileSync(path.join(ROOT, 'manual_docs/index.md'), 'utf8');
+  assert.ok(
+    indexText.includes('(how-to/export-pptx.md)'),
+    'manual_docs index should link export-pptx how-to',
+  );
+
+  const apiText = fs.readFileSync(path.join(ROOT, 'manual_docs/reference/slides-qa-api.md'), 'utf8');
+  for (const token of [
+    '/pptx',
+    'POST /api/sessions/<session_id>/pptx',
+    'GET /api/sessions/<session_id>/pptx',
+    'fallback',
+    'Content-Disposition',
+    'attachment; filename="<session_id>.pptx"',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'Cache-Control: no-store',
+    'X-Content-Type-Options: nosniff',
+    'EXPORT_FAILED',
+    'INVALID_PPTX',
+    'BUILD_FAILED',
+    'SLIDES_EXPORT_TIMEOUT_MS',
+    'SLIDES_EXPORT_ACTIVE_RELEASE_WAIT_MS',
+    'SESSION_BUSY',
+    'session.busy',
+    'Презентация ещё не собрана',
+    'кратковременно',
+  ]) {
+    assert.ok(apiText.includes(token), `slides-qa-api.md should include ${token}`);
+  }
+
+  const subagentsPath = path.join(ROOT, 'manual_docs/how-to/guide-subagents.md');
+  const subagentsText = fs.readFileSync(subagentsPath, 'utf8');
+  for (const token of [
+    'slide-pptx',
+    'модель сессии',
+    'не входит в /guide-models',
+    'export-pptx.md',
+  ]) {
+    assert.ok(subagentsText.includes(token), `guide-subagents.md should include ${token}`);
+  }
+  const subagentsDir = path.dirname(subagentsPath);
+  assert.ok(
+    fs.existsSync(path.join(subagentsDir, 'export-pptx.md')),
+    'relative link export-pptx.md should resolve from guide-subagents.md',
+  );
+
+  const contextText = fs.readFileSync(path.join(ROOT, 'docs/project-context.md'), 'utf8');
+  for (const token of ['SLIDES_EXPORT_TIMEOUT_MS', '/pptx', 'slide-pptx']) {
+    assert.ok(contextText.includes(token), `docs/project-context.md should include ${token}`);
+  }
+});
