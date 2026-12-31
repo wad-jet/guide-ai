@@ -271,6 +271,10 @@
     align-items: center;
     gap: max(6px, 0.6cqw);
   }
+  .stage.has-groups .group-nav {
+    left: max(16px, 1.8cqw);
+    right: max(300px, 25cqw);
+  }
   .group-btn {
     max-width: max(140px, 22ch);
     padding: max(4px, 0.4cqw) max(10px, 0.9cqw);
@@ -326,6 +330,54 @@
     width: min(calc(100vw - 380px), calc(100vh * 16 / 9));
     height: min(100vh, calc((100vw - 380px) * 9 / 16));
   }
+  .pptx-export {
+    position: fixed;
+    top: 12px;
+    right: 84px;
+    z-index: 30;
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    background: #ffffff;
+    color: #111827;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 8px 14px;
+    cursor: pointer;
+    box-shadow: 0 4px 16px rgba(17, 24, 39, 0.12);
+  }
+  .pptx-export:hover:not(:disabled) {
+    border-color: #2563eb;
+    color: #2563eb;
+  }
+  .pptx-export:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  body.qa-open .pptx-export {
+    right: 12px;
+  }
+  .pptx-status {
+    position: fixed;
+    top: 52px;
+    right: 12px;
+    z-index: 30;
+    max-width: min(360px, calc(100vw - 24px));
+    padding: 6px 10px;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    background: #ffffff;
+    color: #374151;
+    font-size: 13px;
+    box-shadow: 0 4px 16px rgba(17, 24, 39, 0.12);
+  }
+  .pptx-status.error {
+    color: #b91c1c;
+  }
+  body.qa-open .pptx-status {
+    right: 392px;
+    max-width: 280px;
+  }
   .qa-toggle {
     position: fixed;
     top: 12px;
@@ -366,6 +418,7 @@
     align-items: center;
     gap: 8px;
     padding: 10px 12px;
+    padding-right: 230px;
     border-bottom: 1px solid #e2e8f0;
   }
   .qa-title {
@@ -612,6 +665,8 @@
   <span class="slide-hint" id="slideHint" title="Управление слайдами: кнопки, стрелки ← →, пробел, Home и End">← → / пробел · Home / End</span>
 </nav>
 <div class="overlay" id="overlay" hidden>Сервер слайдов остановлен — переподключаюсь…</div></main>
+<button class="pptx-export" id="exportPptx" type="button" aria-label="Экспортировать колоду в PowerPoint" title="Собрать .pptx из всех слайдов колоды">Экспорт в PowerPoint</button>
+<div class="pptx-status" id="exportStatus" role="status" aria-live="polite" hidden></div>
 <button class="qa-toggle" id="qaToggle" type="button">Чат</button>
 <aside class="qa-panel" id="qaPanel" hidden aria-label="Чат с агентом">
   <header class="qa-header">
@@ -846,6 +901,11 @@ const DECK = "__DECK__";
   const input = document.getElementById('qaInput');
   const scopeGroup = document.getElementById('qaScope');
   const sendBtn = document.getElementById('qaSend');
+  const exportBtn = document.getElementById('exportPptx');
+  const exportStatusBox = document.getElementById('exportStatus');
+
+  const PPTX_ERROR_FALLBACK = 'Не удалось экспортировать презентацию';
+  const PPTX_NETWORK_ERROR = 'Не удалось связаться с сервером слайдов';
 
   const PANEL_KEY = 'slidesQaPanel';
   const staleUndoIds = new Set();
@@ -895,7 +955,19 @@ const DECK = "__DECK__";
   function isTypingTarget(target) {
     if (!target || !target.tagName) return false;
     const tag = target.tagName.toUpperCase();
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if (
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      tag === 'BUTTON' ||
+      tag === 'A'
+    ) {
+      return true;
+    }
+    return (
+      typeof target.closest === 'function' &&
+      Boolean(target.closest('button, a, input, textarea, select'))
+    );
   }
 
   function clearChildren(element) {
@@ -1062,6 +1134,59 @@ const DECK = "__DECK__";
         fetchState();
       }
     );
+  }
+
+  function setExportStatus(text, isError) {
+    exportStatusBox.textContent = text || '';
+    exportStatusBox.hidden = !text;
+    exportStatusBox.classList.toggle('error', Boolean(isError));
+  }
+
+  function triggerPptxDownload() {
+    const link = document.createElement('a');
+    link.href = '/api/sessions/' + encodeURIComponent(DECK) + '/pptx';
+    link.download = DECK + '.pptx';
+    link.hidden = true;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
+  async function exportPptx() {
+    if (exportBtn.disabled) return;
+    exportBtn.disabled = true;
+    exportBtn.textContent = 'Готовим PowerPoint…';
+    setExportStatus('Готовим PowerPoint…', false);
+    try {
+      const response = await fetch('/api/sessions/' + encodeURIComponent(DECK) + '/pptx', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const data = await response.json().catch(function () {
+        return {};
+      });
+      if (response.ok && data && data.ok === true) {
+        triggerPptxDownload();
+        if (data.fallback === true) {
+          setExportStatus('ИИ-переработка недоступна — собрано из чернового плана', false);
+        } else {
+          setExportStatus('Готово — скачивание началось', false);
+        }
+      } else {
+        setExportStatus(
+          data && typeof data.error === 'string' && data.error
+            ? data.error
+            : PPTX_ERROR_FALLBACK,
+          true
+        );
+      }
+    } catch (err) {
+      setExportStatus(PPTX_NETWORK_ERROR, true);
+    } finally {
+      exportBtn.disabled = false;
+      exportBtn.textContent = 'Экспорт в PowerPoint';
+    }
   }
 
   function deriveCurrentUndoId(messages) {
@@ -1251,6 +1376,7 @@ const DECK = "__DECK__";
     setPanelOpen(false);
   });
   sendBtn.addEventListener('click', sendQuestion);
+  exportBtn.addEventListener('click', exportPptx);
   input.addEventListener('keydown', function (event) {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();

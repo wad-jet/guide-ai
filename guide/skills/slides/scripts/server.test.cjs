@@ -4621,3 +4621,98 @@ test('export: late child events after kill do not break server', async () => {
     if (!srv.exitInfo) await srv.kill();
   }
 });
+
+test('template export pptx static contract', () => {
+  const html = fs.readFileSync(TEMPLATE_PATH, 'utf8');
+  function cssBlock(selector) {
+    const start = html.indexOf(selector + ' {');
+    assert.ok(start !== -1, `template missing CSS selector: ${selector}`);
+    const open = html.indexOf('{', start);
+    const end = html.indexOf('}', open);
+    assert.ok(end !== -1, `unterminated CSS block: ${selector}`);
+    return html.slice(open + 1, end);
+  }
+
+  const exportBlock = cssBlock('.pptx-export');
+  for (const needle of ['position: fixed;', 'top: 12px;', 'right: 84px;', 'z-index: 30;']) {
+    assert.ok(exportBlock.includes(needle), `.pptx-export missing: ${needle}`);
+  }
+  assert.ok(
+    cssBlock('body.qa-open .pptx-export').includes('right: 12px;'),
+    'body.qa-open .pptx-export must set right: 12px;'
+  );
+
+  const statusBlock = cssBlock('.pptx-status');
+  for (const needle of ['position: fixed;', 'top: 52px;', 'right: 12px;', 'z-index: 30;']) {
+    assert.ok(statusBlock.includes(needle), `.pptx-status missing: ${needle}`);
+  }
+  assert.ok(
+    cssBlock('.pptx-status.error').includes('color: #b91c1c;'),
+    '.pptx-status.error must use color: #b91c1c;'
+  );
+  const qaOpenStatus = cssBlock('body.qa-open .pptx-status');
+  for (const needle of ['right: 392px;', 'max-width: 280px;']) {
+    assert.ok(qaOpenStatus.includes(needle), `body.qa-open .pptx-status missing: ${needle}`);
+  }
+
+  const groupNavReserve = cssBlock('.stage.has-groups .group-nav');
+  for (const needle of ['left: max(16px, 1.8cqw);', 'right: max(300px, 25cqw);']) {
+    assert.ok(groupNavReserve.includes(needle), `.stage.has-groups .group-nav missing: ${needle}`);
+  }
+  assert.ok(
+    cssBlock('.stage.has-groups > section').includes('padding-top: max(56px, 7cqw);'),
+    '.stage.has-groups > section must keep padding-top: max(56px, 7cqw);'
+  );
+  assert.ok(
+    cssBlock('.qa-header').includes('padding-right: 230px;'),
+    '.qa-header must include padding-right: 230px;'
+  );
+
+  for (const needle of [
+    'id="exportPptx"',
+    'class="pptx-export"',
+    'type="button"',
+    'aria-label="Экспортировать колоду в PowerPoint"',
+    'title="Собрать .pptx из всех слайдов колоды"',
+    '>Экспорт в PowerPoint</button>',
+    'id="exportStatus"',
+    'role="status"',
+    'aria-live="polite"',
+    'hidden',
+  ]) {
+    assert.ok(html.includes(needle), `template missing markup: ${needle}`);
+  }
+
+  for (const needle of [
+    "'/pptx'",
+    "method: 'POST'",
+    "'Content-Type': 'application/json'",
+    "body: '{}'",
+    'fetch(',
+    'download',
+    'exportStatus',
+    'setExportStatus',
+    'triggerPptxDownload',
+    'Готовим PowerPoint…',
+    'Готово — скачивание началось',
+    'ИИ-переработка недоступна — собрано из чернового плана',
+    'Не удалось экспортировать презентацию',
+    'Не удалось связаться с сервером слайдов',
+  ]) {
+    assert.ok(html.includes(needle), `template missing JS/text: ${needle}`);
+  }
+  assert.ok(!html.includes('location.href ='), 'template must not set location.href');
+
+  const isTypingMatch = /function isTypingTarget\(target\) \{([\s\S]*?)\n  \}/.exec(html);
+  assert.ok(isTypingMatch, 'template must define function isTypingTarget');
+  const isTypingBody = isTypingMatch[1];
+  assert.ok(isTypingBody.includes('BUTTON'), 'isTypingTarget must guard BUTTON');
+  assert.ok(
+    isTypingBody.includes("'A'") || isTypingBody.includes('button, a'),
+    'isTypingTarget must guard A / button, a'
+  );
+  assert.ok(
+    html.includes('if (isTypingTarget(event.target)) return;'),
+    'keydown handler must keep isTypingTarget guard'
+  );
+});
