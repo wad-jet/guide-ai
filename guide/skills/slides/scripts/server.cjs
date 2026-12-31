@@ -8,6 +8,7 @@ const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 
 const { createQaService, validateDeckHtml } = require('./qa.cjs');
+const pptx = require('./pptx.cjs');
 const {
   parseProjects,
   parseSessionsPage,
@@ -31,12 +32,22 @@ const HEARTBEAT_MS = 15000;
 const MAX_API_BODY_BYTES = 64 * 1024;
 const DEFAULT_GENERATE_TIMEOUT_MS = 180000;
 const GENERATE_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
+const DEFAULT_EXPORT_TIMEOUT_MS = 180000;
+const EXPORT_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
+const MAX_EXPORT_PLAN_BYTES = 4 * 1024 * 1024;
+const MAX_PPTX_BYTES = 20 * 1024 * 1024;
+const EXPORT_ACTIVE_RELEASE_WAIT_MS = 2000;
+const EXPORT_ACTIVE_RELEASE_POLL_MS = 50;
+const PPTX_CONTENT_TYPE =
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+const PPTX_NOT_READY_MESSAGE = 'Презентация ещё не собрана';
 
 const API_STATE_PATH = /^\/api\/sessions\/([^/]+)\/state$/;
 const API_QUESTIONS_PATH = /^\/api\/sessions\/([^/]+)\/questions$/;
 const API_CANCEL_PATH = /^\/api\/sessions\/([^/]+)\/tasks\/([^/]+)\/cancel$/;
 const API_UNDO_PATH = /^\/api\/sessions\/([^/]+)\/undo-slide$/;
 const API_SLIDES_PATH = /^\/api\/sessions\/([^/]+)\/slides$/;
+const API_PPTX_PATH = /^\/api\/sessions\/([^/]+)\/pptx$/;
 
 const HOME_SCRIPT = `<script>
 (function () {
@@ -537,6 +548,21 @@ function generateErrorMessage(code) {
   return GENERATE_ERROR_MESSAGES[code] || 'Не удалось сгенерировать слайды';
 }
 
+const EXPORT_ERROR_MESSAGES = {
+  SESSION_NOT_FOUND: 'Сессия не найдена',
+  NO_PROJECT: 'Не удалось определить корень проекта',
+  NOT_FOUND: 'Колода для этой сессии не найдена',
+  INVALID_DECK: 'Колода не прошла проверку',
+  BUSY: 'Уже идёт экспорт или генерация слайдов — дождитесь завершения',
+  SESSION_BUSY: 'Сессия занята другим запросом — повторите после завершения',
+  EXPORT_FAILED: 'Не удалось экспортировать презентацию',
+  INVALID_PPTX: 'Собранная презентация не прошла проверку',
+};
+
+function exportErrorMessage(code) {
+  return EXPORT_ERROR_MESSAGES[code] || EXPORT_ERROR_MESSAGES.EXPORT_FAILED;
+}
+
 function killChildGroup(child, signal = 'SIGKILL') {
   if (!child || typeof child.pid !== 'number') return;
   try {
@@ -772,6 +798,320 @@ function generateDeck(state, sessionId, target) {
   });
 }
 
+function buildExportPrompt({ deckPath, planPath, outPath, scriptPath, skillPath }) {
+  return [
+    'Подготовь экспорт колоды слайдов в презентацию PowerPoint (.pptx).',
+    `Файл колоды: ${deckPath}`,
+    `Черновой план презентации: ${planPath}`,
+    `Готовый файл: ${outPath}`,
+    `Правила формата плана и экспорта смотри в ${skillPath}.`,
+    'Порядок:',
+    '1. Попробуй вызвать субагента slide-pptx инструментом subagent и передай ему пути к плану и колоде; дождись отчёта. Если субагент или инструмент subagent отсутствует/недоступен/завершился с ошибкой, сразу переходи к шагу 2 без ошибки.',
+    `2. Собери презентацию командой: node "${scriptPath}" build --plan "${planPath}" --out "${outPath}"`,
+    `3. Проверь файл командой: node "${scriptPath}" check --file "${outPath}"`,
+    `Если сборка не удалась из-за повреждённого плана, построй его заново командой node "${scriptPath}" plan --deck "${deckPath}" --out "${planPath}" и повтори build.`,
+    `Правила переработки плана: сохрани все слайды, их порядок и смысл; факты, числа, имена и цитаты не меняй и не выдумывай; можно улучшать формулировки и заголовки и разбивать перегруженный слайд на несколько последовательных; добавь заметки докладчика (поле notes, 1–3 предложения) для содержательных слайдов; блок visual — подпись/описание вместо SVG; соблюдай схему плана из ${skillPath}. Сервер примет план, только если сохранены все слайды, их порядок, все числа и ключевые слова исходного плана.`,
+    'Не редактируй файл колоды .html. Верни только короткое подтверждение.',
+  ].join('\n');
+}
+
+function runExportAi(state, sessionId, target, paths) {
+  return new Promise((resolve) => {
+    const opencodeBin =
+      state.opencodeBin || process.env.SLIDES_QA_OPENCODE_BIN || 'opencode';
+    const timeoutMs = parsePositiveNumberEnv(
+      'SLIDES_EXPORT_TIMEOUT_MS',
+      DEFAULT_EXPORT_TIMEOUT_MS
+    );
+    const prompt = buildExportPrompt(paths);
+    const args = ['run', '--session', sessionId, '--format', 'json', '--auto', prompt];
+
+    let settled = false;
+    let captured = 0;
+    let timer = null;
+    let child = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (state.exportChild === child) state.exportChild = null;
+    };
+
+    const settle = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    try {
+      child = spawn(opencodeBin, args, {
+        cwd: target.root,
+        env: { ...process.env },
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      settle({ ok: false, reason: 'spawn' });
+      return;
+    }
+
+    if (!child || !child.stdout || !child.stderr) {
+      if (child && typeof child.kill === 'function') {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+      settle({ ok: false, reason: 'spawn' });
+      return;
+    }
+
+    state.exportChild = child;
+
+    const onOutput = (chunk) => {
+      if (settled) return;
+      const bytes = Buffer.isBuffer(chunk)
+        ? chunk.length
+        : Buffer.byteLength(String(chunk), 'utf8');
+      captured += bytes;
+      if (captured > EXPORT_MAX_BUFFER_BYTES) {
+        killChildGroup(child);
+        settle({ ok: false, reason: 'buffer' });
+      }
+    };
+    child.stdout.on('data', onOutput);
+    child.stderr.on('data', onOutput);
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      killChildGroup(child);
+      settle({ ok: false, reason: 'timeout' });
+    }, timeoutMs);
+
+    child.on('error', () => {
+      if (settled) return;
+      settle({ ok: false, reason: 'spawn' });
+    });
+
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      settle({ ok: code === 0 && !signal, reason: 'exit' });
+    });
+  });
+}
+
+function readExportPlan(planPath) {
+  let stat;
+  try {
+    stat = fs.statSync(planPath);
+    if (!stat.isFile()) return { ok: false, reason: 'plan_read_error' };
+  } catch {
+    return { ok: false, reason: 'plan_read_error' };
+  }
+  if (stat.size > MAX_EXPORT_PLAN_BYTES) {
+    return { ok: false, reason: 'plan_too_large' };
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(planPath, 'utf8');
+  } catch {
+    return { ok: false, reason: 'plan_read_error' };
+  }
+  if (Buffer.byteLength(raw, 'utf8') > MAX_EXPORT_PLAN_BYTES) {
+    return { ok: false, reason: 'plan_too_large' };
+  }
+  let plan;
+  try {
+    plan = JSON.parse(raw);
+  } catch {
+    return { ok: false, reason: 'invalid_plan' };
+  }
+  if (!pptx.validatePlan(plan).ok) return { ok: false, reason: 'invalid_plan' };
+  return { ok: true, plan };
+}
+
+function writePlanAtomic(planPath, text) {
+  const temp = `${planPath}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    fs.writeFileSync(temp, text, 'utf8');
+    fs.renameSync(temp, planPath);
+  } catch (err) {
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
+function finalizePptx(outPath, plan) {
+  let buffer;
+  try {
+    buffer = pptx.buildPptx(plan);
+  } catch {
+    return { ok: false, code: 'EXPORT_FAILED' };
+  }
+  let validation;
+  try {
+    validation = pptx.validatePptx(buffer);
+  } catch {
+    validation = { ok: false };
+  }
+  if (!validation || !validation.ok) return { ok: false, code: 'INVALID_PPTX' };
+  try {
+    pptx.writePptxAtomic(outPath, buffer);
+  } catch {
+    return { ok: false, code: 'EXPORT_FAILED' };
+  }
+  return { ok: true };
+}
+
+function readDeckForExport(deckPath) {
+  let stat;
+  try {
+    stat = fs.statSync(deckPath);
+    if (!stat.isFile()) return { ok: false, code: 'NOT_FOUND' };
+  } catch {
+    return { ok: false, code: 'NOT_FOUND' };
+  }
+  let html;
+  try {
+    html = fs.readFileSync(deckPath, 'utf8');
+  } catch {
+    return { ok: false, code: 'NOT_FOUND' };
+  }
+  if (!validateDeckHtml(html).ok) return { ok: false, code: 'INVALID_DECK' };
+  return { ok: true, html };
+}
+
+async function exportDeck(state, sessionId, target, html) {
+  const slidesDir = path.dirname(target.deckPath);
+  const planPath = path.join(slidesDir, `${sessionId}.pptx.plan.json`);
+  const outPath = path.join(slidesDir, `${sessionId}.pptx`);
+  try {
+    try {
+      fs.unlinkSync(outPath);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        safeLog(`export failed deck=${sessionId} code=EXPORT_FAILED`);
+        return { ok: false, status: 502, code: 'EXPORT_FAILED' };
+      }
+    }
+
+    let draftPlan;
+    try {
+      draftPlan = pptx.deckHtmlToPlan(html);
+    } catch {
+      safeLog(`export failed deck=${sessionId} code=EXPORT_FAILED`);
+      return { ok: false, status: 502, code: 'EXPORT_FAILED' };
+    }
+
+    try {
+      fs.mkdirSync(slidesDir, { recursive: true });
+      writePlanAtomic(planPath, `${JSON.stringify(draftPlan, null, 2)}\n`);
+    } catch {
+      safeLog(`export failed deck=${sessionId} code=EXPORT_FAILED`);
+      return { ok: false, status: 502, code: 'EXPORT_FAILED' };
+    }
+
+    const paths = {
+      deckPath: target.deckPath,
+      planPath,
+      outPath,
+      scriptPath: path.join(__dirname, 'export-pptx.cjs'),
+      skillPath: path.join(__dirname, '..', 'SKILL.md'),
+    };
+    const ai = await runExportAi(state, sessionId, target, paths);
+
+    let accepted = draftPlan;
+    let fallback = true;
+    let fallbackReason = null;
+    if (ai.ok) {
+      const candidate = readExportPlan(planPath);
+      if (!candidate.ok) {
+        fallbackReason = candidate.reason;
+      } else {
+        const preserves = pptx.planPreservesDraft(draftPlan, candidate.plan);
+        if (preserves && preserves.ok) {
+          accepted = candidate.plan;
+          fallback = false;
+        } else {
+          fallbackReason = 'content_changed';
+        }
+      }
+    } else if (ai.reason === 'timeout') {
+      fallbackReason = 'ai_timeout';
+    } else if (ai.reason === 'buffer') {
+      fallbackReason = 'ai_buffer';
+    } else {
+      fallbackReason = 'ai_failed';
+    }
+
+    try {
+      fs.unlinkSync(outPath);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        safeLog(`export failed deck=${sessionId} code=EXPORT_FAILED`);
+        return { ok: false, status: 502, code: 'EXPORT_FAILED' };
+      }
+    }
+
+    let final = finalizePptx(outPath, accepted);
+    if (!final.ok && !fallback) {
+      fallback = true;
+      fallbackReason = 'ai_build_failed';
+      accepted = draftPlan;
+      final = finalizePptx(outPath, draftPlan);
+    }
+    if (!final.ok) {
+      safeLog(`export failed deck=${sessionId} code=${final.code}`);
+      return { ok: false, status: 502, code: final.code };
+    }
+    if (fallback) {
+      safeLog(`export fallback deck=${sessionId} reason=${fallbackReason}`);
+    }
+    return { ok: true, fallback };
+  } finally {
+    state.exportBusy = false;
+    state.exportChild = null;
+    state.exportDeckId = null;
+  }
+}
+
+async function handlePptxDownload(state, res, id) {
+  if (!isValidDeckId(id)) {
+    sendApiError(res, 404, 'NOT_FOUND', PPTX_NOT_READY_MESSAGE);
+    return;
+  }
+  const target = await resolveDeckTarget(state, id);
+  const pptxPath = path.join(path.dirname(target.path), `${id}.pptx`);
+  let buffer = null;
+  try {
+    const stat = fs.statSync(pptxPath);
+    if (stat.isFile() && stat.size <= MAX_PPTX_BYTES) {
+      const candidate = fs.readFileSync(pptxPath);
+      if (candidate.length <= MAX_PPTX_BYTES && pptx.validatePptx(candidate).ok) {
+        buffer = candidate;
+      }
+    }
+  } catch {
+    buffer = null;
+  }
+  if (!buffer) {
+    sendApiError(res, 404, 'NOT_FOUND', PPTX_NOT_READY_MESSAGE);
+    return;
+  }
+  sendResponse(res, 200, PPTX_CONTENT_TYPE, buffer, {
+    'Content-Disposition': `attachment; filename="${id}.pptx"`,
+    'X-Content-Type-Options': 'nosniff',
+  });
+}
+
 async function handleApiRequest(req, res, state, pathname) {
   let match = API_SLIDES_PATH.exec(pathname);
   if (match) {
@@ -841,6 +1181,52 @@ async function handleApiRequest(req, res, state, pathname) {
       safeLog(`generate failed deck=${id} code=${result.code}`);
       sendApiError(res, result.status, result.code, result.error);
     }
+    return;
+  }
+
+  match = API_PPTX_PATH.exec(pathname);
+  if (match) {
+    const id = decodeSegment(match[1]);
+    if (req.method === 'GET') {
+      await handlePptxDownload(state, res, id);
+      return;
+    }
+    if (req.method === 'POST') {
+      const body = await readPostJson(req, res, state);
+      if (body === null) return;
+      if (!isValidDeckId(id)) {
+        sendApiError(res, 404, 'SESSION_NOT_FOUND', exportErrorMessage('SESSION_NOT_FOUND'));
+        return;
+      }
+      const target = await resolveSessionTarget(state, id);
+      if (!target.ok) {
+        safeLog(`export failed deck=${id} code=${target.code}`);
+        sendApiError(res, target.status, target.code, exportErrorMessage(target.code));
+        return;
+      }
+      const deck = readDeckForExport(target.deckPath);
+      if (!deck.ok) {
+        safeLog(`export failed deck=${id} code=${deck.code}`);
+        sendApiError(
+          res,
+          deck.code === 'NOT_FOUND' ? 404 : 409,
+          deck.code,
+          exportErrorMessage(deck.code)
+        );
+        return;
+      }
+      const result = await exportDeck(state, id, target, deck.html);
+      if (result.ok) {
+        safeLog(`export succeeded deck=${id} fallback=${result.fallback}`);
+        sendJson(res, 200, { ok: true, session_id: id, fallback: result.fallback });
+      } else {
+        sendApiError(res, result.status, result.code, exportErrorMessage(result.code));
+      }
+      return;
+    }
+    sendApiError(res, 405, 'METHOD_NOT_ALLOWED', 'Метод не разрешён', {
+      Allow: 'GET, POST',
+    });
     return;
   }
 
@@ -1444,6 +1830,9 @@ async function main() {
     lastActivity: Date.now(),
     generationChild: null,
     generationBusy: false,
+    exportBusy: false,
+    exportChild: null,
+    exportDeckId: null,
     lookupCache: null,
     opencodeBin: process.env.SLIDES_QA_OPENCODE_BIN || 'opencode',
     projectCwd: path.dirname(path.resolve(slidesDir)),

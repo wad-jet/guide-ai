@@ -9,12 +9,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
+const zlib = require('node:zlib');
 
 const SCRIPTS_DIR = __dirname;
 const SERVER_PATH = path.join(SCRIPTS_DIR, 'server.cjs');
 const TEMPLATE_PATH = path.join(SCRIPTS_DIR, 'template.html');
 const SKILL_PATH = path.join(SCRIPTS_DIR, '..', 'SKILL.md');
 const { validateDeckHtml } = require('./qa.cjs');
+const pptx = require('./pptx.cjs');
 
 const tempDirs = [];
 
@@ -206,6 +208,108 @@ function httpRequest(port, reqPath, options = {}) {
   });
 }
 
+function httpRequestBuffer(port, reqPath, options = {}) {
+  return new Promise((resolve, reject) => {
+    const method = options.method || 'GET';
+    const headers = { ...(options.headers || {}) };
+    if (!('Host' in headers) && !options.omitHost) {
+      headers.Host = `127.0.0.1:${port}`;
+    }
+    let bodyBuf = null;
+    if (options.body !== undefined && options.body !== null) {
+      bodyBuf = Buffer.isBuffer(options.body)
+        ? options.body
+        : Buffer.from(String(options.body), 'utf8');
+      const hasLength = Object.keys(headers).some(
+        (key) => key.toLowerCase() === 'content-length'
+      );
+      if (!hasLength) headers['Content-Length'] = bodyBuf.length;
+    }
+    let settled = false;
+    const req = http.request(
+      { host: '127.0.0.1', port, path: reqPath, method, headers, agent: false },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => {
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          settled = true;
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+        res.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+      }
+    );
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+function readZipCentralDirectory(buffer) {
+  let eocd = -1;
+  for (let i = buffer.length - 22; i >= 0; i -= 1) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  assert.notEqual(eocd, -1, 'zip EOCD not found');
+  const count = buffer.readUInt16LE(eocd + 10);
+  const cdSize = buffer.readUInt32LE(eocd + 12);
+  const cdOffset = buffer.readUInt32LE(eocd + 16);
+  const entries = new Map();
+  let p = cdOffset;
+  for (let n = 0; n < count; n += 1) {
+    assert.equal(buffer.readUInt32LE(p), 0x02014b50, 'bad central directory header');
+    const method = buffer.readUInt16LE(p + 10);
+    const compSize = buffer.readUInt32LE(p + 20);
+    const uncompSize = buffer.readUInt32LE(p + 24);
+    const nameLen = buffer.readUInt16LE(p + 28);
+    const extraLen = buffer.readUInt16LE(p + 30);
+    const commentLen = buffer.readUInt16LE(p + 32);
+    const localOffset = buffer.readUInt32LE(p + 42);
+    const name = buffer.subarray(p + 46, p + 46 + nameLen).toString('ascii');
+    entries.set(name, { method, compSize, uncompSize, localOffset });
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  assert.equal(p, cdOffset + cdSize, 'central directory size mismatch');
+  return entries;
+}
+
+function zipEntryNames(buffer) {
+  return Array.from(readZipCentralDirectory(buffer).keys());
+}
+
+function readZipEntry(buffer, name) {
+  const entries = readZipCentralDirectory(buffer);
+  const entry = entries.get(name);
+  assert.ok(entry, `zip entry not found: ${name}`);
+  const lo = entry.localOffset;
+  assert.equal(buffer.readUInt32LE(lo), 0x04034b50, 'bad local header');
+  const nameLen = buffer.readUInt16LE(lo + 26);
+  const extraLen = buffer.readUInt16LE(lo + 28);
+  const dataStart = lo + 30 + nameLen + extraLen;
+  const raw = buffer.subarray(dataStart, dataStart + entry.compSize);
+  const data = entry.method === 0 ? Buffer.from(raw) : zlib.inflateRawSync(raw);
+  assert.equal(data.length, entry.uncompSize);
+  return data.toString('utf8');
+}
+
 function rawRequest(port, raw) {
   return new Promise((resolve, reject) => {
     const socket = net.connect({ host: '127.0.0.1', port }, () => {
@@ -340,6 +444,7 @@ const FAKE_OPENCODE = `#!/usr/bin/env node
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 
 const stateDir = process.env.FAKE_STATE_DIR;
 if (!stateDir) process.exit(2);
@@ -352,7 +457,27 @@ const lookupLog = path.join(stateDir, 'lookup.log');
 function readActive() {
   try {
     const parsed = JSON.parse(fs.readFileSync(activeFile, 'utf8'));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const ttlRaw = process.env.FAKE_ACTIVE_TTL_MS || '';
+      const ttl = Number(ttlRaw);
+      if (ttlRaw !== '' && Number.isFinite(ttl)) {
+        const now = Date.now();
+        const filtered = {};
+        for (const [key, value] of Object.entries(parsed)) {
+          if (
+            value &&
+            typeof value === 'object' &&
+            typeof value.expiresAt === 'number' &&
+            value.expiresAt <= now
+          ) {
+            continue;
+          }
+          filtered[key] = value;
+        }
+        return filtered;
+      }
+      return parsed;
+    }
   } catch {}
   return {};
 }
@@ -503,7 +628,13 @@ if (args[0] === 'run') {
   }, 40);
 
   const active = readActive();
-  active[id] = { type: 'running' };
+  const activeEntry = { type: 'running' };
+  const activeTtlRaw = process.env.FAKE_ACTIVE_TTL_MS || '';
+  const activeTtl = Number(activeTtlRaw);
+  if (activeTtlRaw !== '' && Number.isFinite(activeTtl)) {
+    activeEntry.expiresAt = Date.now() + activeTtl;
+  }
+  active[id] = activeEntry;
   writeActive(active);
 
   let cleaned = false;
@@ -534,6 +665,140 @@ if (args[0] === 'run') {
     );
     fs.writeFileSync(path.join(stateDir, 'run.prompt'), prompt);
   } catch {}
+
+  if (prompt.includes('Черновой план презентации: ')) {
+    let exportDeckFile = '';
+    let exportPlanFile = '';
+    let exportOutFile = '';
+    let exportSkillPath = '';
+    for (const line of prompt.split('\\n')) {
+      if (line.startsWith('Файл колоды: ')) {
+        exportDeckFile = line.slice('Файл колоды: '.length).trim();
+      } else if (line.startsWith('Черновой план презентации: ')) {
+        exportPlanFile = line.slice('Черновой план презентации: '.length).trim();
+      } else if (line.startsWith('Готовый файл: ')) {
+        exportOutFile = line.slice('Готовый файл: '.length).trim();
+      } else if (line.startsWith('Правила формата плана и экспорта смотри в ')) {
+        exportSkillPath = line
+          .slice('Правила формата плана и экспорта смотри в '.length)
+          .trim();
+      }
+    }
+    const scriptMatch = /"([^"]*export-pptx\\.cjs)"/.exec(prompt);
+    const scriptFile = scriptMatch ? scriptMatch[1] : '';
+    try {
+      fs.writeFileSync(
+        path.join(stateDir, 'export.args.json'),
+        JSON.stringify({ args, cwd: process.cwd() })
+      );
+    } catch {}
+
+    const exportMode = readControl('export.mode');
+    const exportEdit = readControl('export.edit');
+
+    if (exportMode === 'error') {
+      cleanup();
+      process.exit(1);
+    }
+    if (exportMode === 'hang') {
+      setTimeout(() => {
+        cleanup();
+        process.exit(0);
+      }, 5000);
+      return;
+    }
+    if (exportMode === 'spam') {
+      const chunk = 'X'.repeat(1024 * 1024);
+      for (let i = 0; i < 3; i += 1) {
+        try {
+          fs.writeSync(1, chunk);
+        } catch {}
+      }
+      cleanup();
+      process.exit(0);
+    }
+
+    if (exportEdit) {
+      if (exportEdit === 'bad-json') {
+        fs.writeFileSync(exportPlanFile, '{broken');
+      } else if (exportEdit === 'invalid-schema') {
+        fs.writeFileSync(exportPlanFile, '{"version":1,"slides":[]}');
+      } else if (exportEdit === 'recreate') {
+        execFileSync(process.execPath, [
+          scriptFile,
+          'plan',
+          '--deck',
+          exportDeckFile,
+          '--out',
+          exportPlanFile,
+        ]);
+      } else {
+        const editedPlan = JSON.parse(fs.readFileSync(exportPlanFile, 'utf8'));
+        if (exportEdit === 'notes') {
+          for (const slide of editedPlan.slides) slide.notes = 'Заметки ИИ';
+        } else if (exportEdit === 'split') {
+          const firstSlide = editedPlan.slides[0];
+          const firstBlocks = Array.isArray(firstSlide.blocks) ? firstSlide.blocks : [];
+          const makePart = (partBlocks) => {
+            const part = { title: firstSlide.title };
+            if (firstSlide.lead !== undefined) part.lead = firstSlide.lead;
+            if (firstSlide.note !== undefined) part.note = firstSlide.note;
+            part.blocks = partBlocks;
+            part.notes = 'Заметки ИИ';
+            return part;
+          };
+          editedPlan.slides.splice(
+            0,
+            1,
+            makePart(firstBlocks.slice(0, 1)),
+            makePart(firstBlocks.slice(1))
+          );
+        } else if (exportEdit === 'drop') {
+          editedPlan.slides.splice(0, 1);
+        } else if (exportEdit === 'reorder' && editedPlan.slides.length >= 2) {
+          const tmpSlide = editedPlan.slides[0];
+          editedPlan.slides[0] = editedPlan.slides[1];
+          editedPlan.slides[1] = tmpSlide;
+        }
+        let serialized = JSON.stringify(editedPlan, null, 2) + '\\n';
+        if (exportEdit === 'lose-number') {
+          serialized = serialized.replace('18', '19');
+        }
+        fs.writeFileSync(exportPlanFile, serialized);
+      }
+    }
+
+    if (exportMode === 'bad-plan-and-pptx') {
+      fs.writeFileSync(exportPlanFile, '{broken');
+      fs.writeFileSync(exportOutFile, 'not-a-zip');
+      cleanup();
+      process.exit(0);
+    }
+
+    try {
+      execFileSync(process.execPath, [
+        scriptFile,
+        'build',
+        '--plan',
+        exportPlanFile,
+        '--out',
+        exportOutFile,
+      ]);
+    } catch {}
+    try {
+      execFileSync(process.execPath, [scriptFile, 'check', '--file', exportOutFile]);
+    } catch {}
+    if (exportMode === 'bad-pptx') {
+      fs.writeFileSync(exportOutFile, 'not-a-zip');
+    } else if (exportMode === 'mkdir-out') {
+      try {
+        fs.rmSync(exportOutFile, { force: true });
+      } catch {}
+      fs.mkdirSync(exportOutFile);
+    }
+    finish();
+    return;
+  }
 
   let deckFile = process.env.FAKE_DECK_FILE || null;
   for (const line of prompt.split('\\n')) {
@@ -602,6 +867,8 @@ const DECK_ORIGINAL = '<section><h2>Оригинал</h2><p>Текст слай�
 const DECK_ORIGINAL_B = '<section><h2>B</h2><p>Другая колода</p></section>\n';
 const DECK_CANONICAL =
   '<section><h2>Сравнение</h2><div class="bars"><div class="bar-row"><div class="bar-label">A</div><div class="bar-track"><div class="bar-fill" style="width: 18%"></div></div><div class="bar-value">18%</div></div></div></section>\n';
+const DECK_EXPORT =
+  '<section><h2>Итоги 2026</h2><p class="lead">Рост 18%</p><p>Планы 2027</p><p class="note">Источник</p></section>\n<section><h2>Бюджет</h2><ul><li>10 млн</li><li>20 млн</li></ul></section>\n';
 
 function makeQaWorkspace(options = {}) {
   const root = makeTmp();
@@ -3422,4 +3689,495 @@ test('template QA panel static contract', () => {
   assert.ok(html.includes('scopeGroup.disabled = true'));
   assert.ok(html.includes('scopeGroup.disabled = blocked'));
   assert.ok(html.includes('.qa-scope'));
+});
+
+test('POST /pptx: success accepts AI plan, includes notes and self-contained prompt', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(ws, 'export.edit', 'notes');
+  const srv = spawnQaServer(ws);
+  try {
+    const { json } = await srv.waitStarted();
+    const port = json.port;
+    const res = await postJson(port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['content-type'], 'application/json; charset=utf-8');
+    assert.deepEqual(JSON.parse(res.body), { ok: true, session_id: 'a', fallback: false });
+
+    const pptxPath = path.join(ws.slidesDir, 'a.pptx');
+    assert.ok(fs.existsSync(pptxPath), 'exported pptx must exist');
+    const buf = fs.readFileSync(pptxPath);
+    assert.ok(pptx.validatePptx(buf).ok, 'exported pptx must be valid');
+    const names = zipEntryNames(buf);
+    assert.ok(names.includes('ppt/notesSlides/notesSlide1.xml'));
+    assert.ok(names.includes('ppt/notesSlides/notesSlide2.xml'));
+    assert.ok(
+      readZipEntry(buf, 'ppt/notesSlides/notesSlide1.xml').includes('Заметки ИИ')
+    );
+    const planPath = path.join(ws.slidesDir, 'a.pptx.plan.json');
+    assert.ok(pptx.validatePlan(JSON.parse(fs.readFileSync(planPath, 'utf8'))).ok);
+    assert.equal(readDeckFile(ws, 'a'), DECK_EXPORT);
+
+    const runArgs = JSON.parse(
+      fs.readFileSync(path.join(ws.stateDir, 'run.args.json'), 'utf8')
+    );
+    const prompt = fs.readFileSync(path.join(ws.stateDir, 'run.prompt'), 'utf8');
+    const deckPath = path.join(ws.slidesDir, 'a.html');
+    const outPath = path.join(ws.slidesDir, 'a.pptx');
+    const scriptPath = path.join(SCRIPTS_DIR, 'export-pptx.cjs');
+    const skillPath = path.join(SCRIPTS_DIR, '..', 'SKILL.md');
+    assert.ok(prompt.includes(`Файл колоды: ${deckPath}`));
+    assert.ok(prompt.includes(`Черновой план презентации: ${planPath}`));
+    assert.ok(prompt.includes(`Готовый файл: ${outPath}`));
+    assert.ok(
+      prompt.includes(`node "${scriptPath}" build --plan "${planPath}" --out "${outPath}"`)
+    );
+    assert.ok(prompt.includes(`node "${scriptPath}" check --file "${outPath}"`));
+    assert.ok(prompt.includes(`Правила формата плана и экспорта смотри в ${skillPath}.`));
+    for (const token of [
+      'slide-pptx',
+      'subagent',
+      'export-pptx.cjs',
+      'SKILL.md',
+      'Не редактируй файл колоды .html',
+      'Правила переработки плана',
+    ]) {
+      assert.ok(prompt.includes(token), `export prompt must include ${token}`);
+    }
+    assert.deepEqual(runArgs.args, [
+      'run',
+      '--session',
+      'a',
+      '--format',
+      'json',
+      '--auto',
+      prompt,
+    ]);
+    assert.ok(!runArgs.args.includes('--agent'));
+    assert.equal(runArgs.cwd, ws.root);
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('POST /pptx: AI error fallback replaces stale file with fresh deck content', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  const stalePlan = pptx.deckHtmlToPlan('<section><h2>Старое</h2></section>');
+  fs.writeFileSync(path.join(ws.slidesDir, 'a.pptx'), pptx.buildPptx(stalePlan));
+  setControl(ws, 'export.mode', 'error');
+  const srv = spawnQaServer(ws);
+  try {
+    const { json } = await srv.waitStarted();
+    const res = await postJson(json.port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body), { ok: true, session_id: 'a', fallback: true });
+    const runLog = fs.readFileSync(path.join(ws.stateDir, 'run.log'), 'utf8');
+    assert.ok(runLog.includes('a'));
+    const buf = fs.readFileSync(path.join(ws.slidesDir, 'a.pptx'));
+    assert.ok(pptx.validatePptx(buf).ok, 'fallback pptx must be valid');
+    const slide1 = readZipEntry(buf, 'ppt/slides/slide1.xml');
+    assert.ok(slide1.includes('Итоги 2026'), 'fresh deck content must replace stale');
+    assert.ok(!slide1.includes('Старое'), 'stale content must be gone');
+    assert.ok(
+      await pollUntil(
+        () => srv.stderr.includes('export fallback deck=a reason=ai_failed'),
+        1000,
+        10
+      ),
+      `missing fallback log; stderr=${srv.stderr}`
+    );
+    assert.ok(!srv.stderr.includes('FAKE_RAW_STDERR'));
+    assert.ok(!srv.stderr.includes('Подготовь экспорт колоды'));
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('POST /pptx: rejects invalid or content-changing AI plans with fallback', async () => {
+  const cases = [
+    ['bad-json', 'invalid_plan'],
+    ['invalid-schema', 'invalid_plan'],
+    ['drop', 'content_changed'],
+    ['reorder', 'content_changed'],
+    ['lose-number', 'content_changed'],
+  ];
+  for (const [editMode, reason] of cases) {
+    const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+    setControl(ws, 'export.edit', editMode);
+    const srv = spawnQaServer(ws);
+    try {
+      const { json } = await srv.waitStarted();
+      const res = await postJson(json.port, '/api/sessions/a/pptx', {});
+      assert.equal(res.status, 200, `mode ${editMode}`);
+      assert.deepEqual(
+        JSON.parse(res.body),
+        { ok: true, session_id: 'a', fallback: true },
+        `mode ${editMode}`
+      );
+      const buf = fs.readFileSync(path.join(ws.slidesDir, 'a.pptx'));
+      assert.ok(pptx.validatePptx(buf).ok, `mode ${editMode}: pptx must be valid`);
+      const slide1 = readZipEntry(buf, 'ppt/slides/slide1.xml');
+      assert.ok(slide1.includes('Итоги 2026'), `mode ${editMode}: slide1 content`);
+      assert.ok(
+        await pollUntil(
+          () => srv.stderr.includes(`export fallback deck=a reason=${reason}`),
+          1000,
+          10
+        ),
+        `mode ${editMode}: missing reason ${reason}; stderr=${srv.stderr}`
+      );
+      assert.ok(!srv.stderr.includes('{broken'), `mode ${editMode}: leaked raw plan`);
+      assert.ok(!srv.stderr.includes('"version"'), `mode ${editMode}: leaked raw JSON`);
+    } finally {
+      if (!srv.exitInfo) await srv.kill();
+    }
+  }
+});
+
+test('POST /pptx: accepts valid split plan and server rebuilds AI-written pptx', async () => {
+  const wsSplit = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(wsSplit, 'export.edit', 'split');
+  const srvSplit = spawnQaServer(wsSplit);
+  try {
+    const { json } = await srvSplit.waitStarted();
+    const res = await postJson(json.port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body), { ok: true, session_id: 'a', fallback: false });
+    const buf = fs.readFileSync(path.join(wsSplit.slidesDir, 'a.pptx'));
+    assert.ok(pptx.validatePptx(buf).ok);
+    const names = zipEntryNames(buf);
+    for (const name of [
+      'ppt/slides/slide1.xml',
+      'ppt/slides/slide2.xml',
+      'ppt/slides/slide3.xml',
+      'ppt/notesSlides/notesSlide1.xml',
+      'ppt/notesSlides/notesSlide2.xml',
+    ]) {
+      assert.ok(names.includes(name), `split pptx must include ${name}`);
+    }
+    assert.ok(
+      readZipEntry(buf, 'ppt/slides/slide3.xml').includes('Бюджет'),
+      'slide3 must be the second original slide'
+    );
+  } finally {
+    if (!srvSplit.exitInfo) await srvSplit.kill();
+  }
+
+  const wsBadPptx = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(wsBadPptx, 'export.edit', 'notes');
+  setControl(wsBadPptx, 'export.mode', 'bad-pptx');
+  const srvBadPptx = spawnQaServer(wsBadPptx);
+  try {
+    const { json } = await srvBadPptx.waitStarted();
+    const res = await postJson(json.port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body), { ok: true, session_id: 'a', fallback: false });
+    const buf = fs.readFileSync(path.join(wsBadPptx.slidesDir, 'a.pptx'));
+    assert.ok(pptx.validatePptx(buf).ok, 'server must rebuild AI-written pptx');
+    assert.ok(
+      readZipEntry(buf, 'ppt/slides/slide1.xml').includes('Заметки ИИ') ||
+        readZipEntry(buf, 'ppt/notesSlides/notesSlide1.xml').includes('Заметки ИИ'),
+      'accepted plan notes must be present after rebuild'
+    );
+  } finally {
+    if (!srvBadPptx.exitInfo) await srvBadPptx.kill();
+  }
+});
+
+test('POST /pptx: AI recreating draft via plan command yields fallback false', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(ws, 'export.edit', 'recreate');
+  const srv = spawnQaServer(ws);
+  try {
+    const { json } = await srv.waitStarted();
+    const res = await postJson(json.port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body), { ok: true, session_id: 'a', fallback: false });
+    const buf = fs.readFileSync(path.join(ws.slidesDir, 'a.pptx'));
+    assert.ok(pptx.validatePptx(buf).ok);
+    assert.ok(readZipEntry(buf, 'ppt/slides/slide1.xml').includes('Итоги 2026'));
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('POST /pptx: 502 EXPORT_FAILED for outPath directory and planPath directory, AI not started', async () => {
+  const wsOut = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  const outDir = path.join(wsOut.slidesDir, 'a.pptx');
+  fs.mkdirSync(outDir);
+  fs.writeFileSync(path.join(outDir, 'keep.txt'), 'x');
+  const srvOut = spawnQaServer(wsOut);
+  try {
+    const { json } = await srvOut.waitStarted();
+    const res = await postJson(json.port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 502);
+    assert.deepEqual(JSON.parse(res.body), {
+      error: 'Не удалось экспортировать презентацию',
+      code: 'EXPORT_FAILED',
+    });
+    const runLogPath = path.join(wsOut.stateDir, 'run.log');
+    assert.ok(
+      !fs.existsSync(runLogPath) || fs.readFileSync(runLogPath, 'utf8').trim() === '',
+      'AI must not start when outPath is a directory'
+    );
+    assert.ok(fs.statSync(outDir).isDirectory(), 'directory outPath must remain');
+    assert.deepEqual(
+      fs.readdirSync(wsOut.slidesDir).filter((name) => name.includes('.tmp-')),
+      []
+    );
+  } finally {
+    if (!srvOut.exitInfo) await srvOut.kill();
+  }
+
+  const wsPlan = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  const planDir = path.join(wsPlan.slidesDir, 'a.pptx.plan.json');
+  fs.mkdirSync(planDir);
+  const oldOutPath = path.join(wsPlan.slidesDir, 'a.pptx');
+  fs.writeFileSync(
+    oldOutPath,
+    pptx.buildPptx(pptx.deckHtmlToPlan('<section><h2>Старое</h2></section>'))
+  );
+  const srvPlan = spawnQaServer(wsPlan);
+  try {
+    const { json } = await srvPlan.waitStarted();
+    const res = await postJson(json.port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 502);
+    assert.deepEqual(JSON.parse(res.body), {
+      error: 'Не удалось экспортировать презентацию',
+      code: 'EXPORT_FAILED',
+    });
+    assert.equal(
+      fs.existsSync(path.join(wsPlan.stateDir, 'run.log')),
+      false,
+      'AI must not start when planPath is a directory'
+    );
+    assert.equal(fs.existsSync(oldOutPath), false, 'stale pptx must be removed');
+    assert.ok(fs.statSync(planDir).isDirectory(), 'planPath directory must remain');
+    assert.deepEqual(
+      fs.readdirSync(wsPlan.slidesDir).filter((name) => name.includes('.tmp-')),
+      []
+    );
+  } finally {
+    if (!srvPlan.exitInfo) await srvPlan.kill();
+  }
+});
+
+test('POST /pptx: 502 EXPORT_FAILED when final write fails, 502 INVALID_PPTX when validation fails', async () => {
+  const wsMkdir = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(wsMkdir, 'export.mode', 'mkdir-out');
+  const srvMkdir = spawnQaServer(wsMkdir);
+  try {
+    const { json } = await srvMkdir.waitStarted();
+    const res = await postJson(json.port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 502);
+    assert.deepEqual(JSON.parse(res.body), {
+      error: 'Не удалось экспортировать презентацию',
+      code: 'EXPORT_FAILED',
+    });
+    assert.ok(
+      fs.statSync(path.join(wsMkdir.slidesDir, 'a.pptx')).isDirectory(),
+      'AI-created directory at outPath remains'
+    );
+    assert.deepEqual(
+      fs.readdirSync(wsMkdir.slidesDir).filter((name) => name.includes('.tmp-')),
+      []
+    );
+  } finally {
+    if (!srvMkdir.exitInfo) await srvMkdir.kill();
+  }
+
+  const preloadDir = makeTmp();
+  const preloadPath = path.join(preloadDir, 'force-invalid-pptx.cjs');
+  fs.writeFileSync(
+    preloadPath,
+    [
+      "'use strict';",
+      "const Module = require('node:module');",
+      'const originalLoad = Module._load;',
+      `const target = ${JSON.stringify(SERVER_PATH)};`,
+      'Module._load = function (request, parent, isMain) {',
+      '  const loaded = originalLoad.apply(this, arguments);',
+      "  if (process.env.FAKE_FORCE_INVALID_PPTX === '1' && request === './pptx.cjs' && parent && parent.filename === target) {",
+      "    return Object.assign({}, loaded, { validatePptx: function () { return { ok: false, reason: 'forced' }; } });",
+      '  }',
+      '  return loaded;',
+      '};',
+      '',
+    ].join('\n')
+  );
+  const wsInvalid = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  setControl(wsInvalid, 'export.edit', 'notes');
+  const srvInvalid = spawnQaServer(wsInvalid, {
+    env: {
+      NODE_OPTIONS: `--require ${preloadPath}`,
+      FAKE_FORCE_INVALID_PPTX: '1',
+    },
+  });
+  try {
+    const { json } = await srvInvalid.waitStarted();
+    const res = await postJson(json.port, '/api/sessions/a/pptx', {});
+    assert.equal(res.status, 502);
+    assert.deepEqual(JSON.parse(res.body), {
+      error: 'Собранная презентация не прошла проверку',
+      code: 'INVALID_PPTX',
+    });
+    assert.equal(
+      fs.existsSync(path.join(wsInvalid.slidesDir, 'a.pptx')),
+      false,
+      'invalid pptx must not be written'
+    );
+    assert.deepEqual(
+      fs.readdirSync(wsInvalid.slidesDir).filter((name) => name.includes('.tmp-')),
+      []
+    );
+  } finally {
+    if (!srvInvalid.exitInfo) await srvInvalid.kill();
+  }
+});
+
+test('POST /pptx: bad request, missing deck, invalid deck, session errors', async () => {
+  const ws = makeQaWorkspace({
+    decks: { a: DECK_EXPORT, bad: '<section><script>x</script></section>' },
+  });
+  writeLookup(
+    ws,
+    [{ id: 'p1', canonical: ws.root }],
+    [
+      { id: 'a', title: 'a', projectID: 'p1', location: { directory: ws.root } },
+      { id: 'b', title: 'b', projectID: 'p1', location: { directory: ws.root } },
+      { id: 'bad', title: 'bad', projectID: 'p1', location: { directory: ws.root } },
+      { id: 'ses_noroot', title: 'Orphan', projectID: 'pZ', location: { directory: '' } },
+    ]
+  );
+  const srv = spawnQaServer(ws, { env: { FAKE_MISSING_SESSION: 'zzz' } });
+  try {
+    const { json } = await srv.waitStarted();
+    const port = json.port;
+
+    const badJson = await postJson(port, '/api/sessions/a/pptx', {}, { body: '{' });
+    assert.equal(badJson.status, 400);
+    assert.equal(JSON.parse(badJson.body).code, 'BAD_REQUEST');
+
+    const badType = await postJson(
+      port,
+      '/api/sessions/a/pptx',
+      {},
+      { headers: { 'Content-Type': 'text/plain' } }
+    );
+    assert.equal(badType.status, 400);
+    assert.equal(JSON.parse(badType.body).code, 'BAD_REQUEST');
+
+    const badOrigin = await postJson(
+      port,
+      '/api/sessions/a/pptx',
+      {},
+      { origin: 'http://evil.example' }
+    );
+    assert.equal(badOrigin.status, 403);
+    assert.equal(JSON.parse(badOrigin.body).code, 'FORBIDDEN');
+
+    const tooLarge = await postJson(
+      port,
+      '/api/sessions/a/pptx',
+      undefined,
+      { body: JSON.stringify({ x: 'a'.repeat(70 * 1024) }) }
+    );
+    assert.equal(tooLarge.status, 413);
+    assert.equal(JSON.parse(tooLarge.body).code, 'PAYLOAD_TOO_LARGE');
+
+    const missingDeck = await postJson(port, '/api/sessions/b/pptx', {});
+    assert.equal(missingDeck.status, 404);
+    assert.deepEqual(JSON.parse(missingDeck.body), {
+      error: 'Колода для этой сессии не найдена',
+      code: 'NOT_FOUND',
+    });
+
+    const invalidDeck = await postJson(port, '/api/sessions/bad/pptx', {});
+    assert.equal(invalidDeck.status, 409);
+    assert.deepEqual(JSON.parse(invalidDeck.body), {
+      error: 'Колода не прошла проверку',
+      code: 'INVALID_DECK',
+    });
+
+    const missingSession = await postJson(port, '/api/sessions/zzz/pptx', {});
+    assert.equal(missingSession.status, 404);
+    assert.deepEqual(JSON.parse(missingSession.body), {
+      error: 'Сессия не найдена',
+      code: 'SESSION_NOT_FOUND',
+    });
+
+    const noProject = await postJson(port, '/api/sessions/ses_noroot/pptx', {});
+    assert.equal(noProject.status, 409);
+    assert.deepEqual(JSON.parse(noProject.body), {
+      error: 'Не удалось определить корень проекта',
+      code: 'NO_PROJECT',
+    });
+
+    const invalidId = await postJson(port, '/api/sessions/%20/pptx', {});
+    assert.equal(invalidId.status, 404);
+    assert.deepEqual(JSON.parse(invalidId.body), {
+      error: 'Сессия не найдена',
+      code: 'SESSION_NOT_FOUND',
+    });
+
+    assert.equal(fs.existsSync(path.join(ws.stateDir, 'run.args.json')), false);
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
+});
+
+test('GET /pptx: downloads built pptx with required headers and errors', async () => {
+  const ws = makeQaWorkspace({ decks: { a: DECK_EXPORT } });
+  const pptxPath = path.join(ws.slidesDir, 'a.pptx');
+  const built = pptx.buildPptx(pptx.deckHtmlToPlan(DECK_EXPORT));
+  fs.writeFileSync(pptxPath, built);
+  const srv = spawnQaServer(ws);
+  try {
+    const { json } = await srv.waitStarted();
+    const port = json.port;
+
+    const dl = await httpRequestBuffer(port, '/api/sessions/a/pptx');
+    assert.equal(dl.status, 200);
+    assert.equal(
+      dl.headers['content-type'],
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+    );
+    assert.equal(dl.headers['content-disposition'], 'attachment; filename="a.pptx"');
+    assert.equal(dl.headers['content-length'], String(built.length));
+    assert.equal(dl.headers['cache-control'], 'no-store');
+    assert.equal(dl.headers['x-content-type-options'], 'nosniff');
+    assert.ok(dl.body.equals(built), 'downloaded body must match file bytes');
+
+    fs.unlinkSync(pptxPath);
+    const missing = await httpRequest(port, '/api/sessions/a/pptx');
+    assert.equal(missing.status, 404);
+    assert.deepEqual(JSON.parse(missing.body), {
+      error: 'Презентация ещё не собрана',
+      code: 'NOT_FOUND',
+    });
+
+    fs.writeFileSync(pptxPath, 'garbage');
+    const garbage = await httpRequest(port, '/api/sessions/a/pptx');
+    assert.equal(garbage.status, 404);
+    assert.deepEqual(JSON.parse(garbage.body), {
+      error: 'Презентация ещё не собрана',
+      code: 'NOT_FOUND',
+    });
+
+    const put = await httpRequest(port, '/api/sessions/a/pptx', { method: 'PUT' });
+    assert.equal(put.status, 405);
+    assert.equal(put.headers.allow, 'GET, POST');
+    assert.deepEqual(JSON.parse(put.body), {
+      error: 'Метод не разрешён',
+      code: 'METHOD_NOT_ALLOWED',
+    });
+
+    const badId = await httpRequest(port, '/api/sessions/%20/pptx');
+    assert.equal(badId.status, 404);
+    assert.deepEqual(JSON.parse(badId.body), {
+      error: 'Презентация ещё не собрана',
+      code: 'NOT_FOUND',
+    });
+  } finally {
+    if (!srv.exitInfo) await srv.kill();
+  }
 });
