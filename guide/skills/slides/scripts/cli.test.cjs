@@ -1409,6 +1409,7 @@ test('static: guide sources use OPENCODE_DIR token and no literal .opencode path
     'guide/agents/slide-designer.md',
     'guide/agents/slide-charts.md',
     'guide/agents/slide-images.md',
+    'guide/agents/slide-pptx.md',
     'guide/commands/guide-models.md',
     'guide/commands/guide-test-agents.md',
     'guide/skills/slides/SKILL.md',
@@ -1479,4 +1480,121 @@ test('static: publication docs, license, gitignore and privacy contract', () => 
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     assert.equal(CONFIDENTIAL_TOPIC_PATTERN.test(text), false, `${rel} mentions confidential topic`);
   }
+});
+
+test('static: slide-pptx agent, guide and skill export contract', () => {
+  const agentPath = path.join(ROOT, 'guide/agents/slide-pptx.md');
+  assert.ok(fs.existsSync(agentPath), 'guide/agents/slide-pptx.md should exist');
+  const agentText = fs.readFileSync(agentPath, 'utf8');
+  const agent = splitFrontmatter(agentText);
+
+  assert.match(agent.frontmatter, /^description: .+/m, 'slide-pptx: description');
+  assert.match(agent.frontmatter, /^mode: subagent$/m, 'slide-pptx: mode subagent');
+  assert.match(agent.frontmatter, /^hidden: true$/m, 'slide-pptx: hidden true');
+  for (const forbidden of [/^model:/m, /^permission:/m, /^bash:/m, /^task:/m, /^tools:/m]) {
+    assert.equal(forbidden.test(agent.frontmatter), false, `slide-pptx: forbidden field ${forbidden}`);
+  }
+  assert.ok(agent.frontmatter.includes('permissions:'), 'slide-pptx: permissions list');
+  for (const rule of [
+    'action: shell',
+    'action: subagent',
+    'action: question',
+    'action: webfetch',
+    'action: websearch',
+    'action: browser',
+    'action: generate_image',
+    'action: execute',
+    'action: "*_*"',
+    'action: external_directory',
+    'action: edit',
+  ]) {
+    assert.ok(agent.frontmatter.includes(rule), `slide-pptx: should include rule ${rule}`);
+  }
+  assert.ok(agent.frontmatter.includes('resource: "*"'), 'slide-pptx: deny resource *');
+  assert.ok(agent.frontmatter.includes('resource: ".slides/**"'), 'slide-pptx: .slides/** resource');
+  assert.ok(agent.frontmatter.includes('effect: deny'), 'slide-pptx: deny effect');
+  assert.ok(agent.frontmatter.includes('effect: allow'), 'slide-pptx: allow effect');
+
+  for (const token of [
+    '.slides/<id>.pptx.plan.json',
+    '.slides/<id>.html',
+    'SKILL.md',
+    '{{OPENCODE_DIR}}',
+    'notes',
+    'visual',
+    'SVG',
+    'не трогает другие файлы',
+    'не запускает команды',
+    'не вызывает субагентов',
+    '1–5 строк',
+  ]) {
+    assert.ok(agent.body.includes(token), `slide-pptx body should include ${token}`);
+  }
+  assert.ok(agentText.includes('{{OPENCODE_DIR}}'), 'slide-pptx should include {{OPENCODE_DIR}}');
+  assert.equal(agentText.includes('.opencode/'), false, 'slide-pptx must not contain literal .opencode/');
+
+  const guideBody = splitFrontmatter(
+    fs.readFileSync(path.join(ROOT, 'guide/agents/guide.md'), 'utf8'),
+  ).body;
+  for (const token of [
+    'slide-pptx',
+    'subagent',
+    'export-pptx.cjs',
+    'build',
+    'check',
+    'fallback',
+    'не меняет файл колоды',
+    '.html',
+  ]) {
+    assert.ok(guideBody.includes(token), `guide.md should include ${token}`);
+  }
+
+  const skillBody = splitFrontmatter(
+    fs.readFileSync(path.join(ROOT, 'guide/skills/slides/SKILL.md'), 'utf8'),
+  ).body;
+  assert.match(skillBody, /^##\s+Reference:\s+экспорт в PowerPoint\s*$/m, 'SKILL.md should have export reference heading');
+  for (const token of [
+    'export-pptx.cjs',
+    'plan --deck',
+    'build --plan',
+    'check --file',
+    'version',
+    'slides',
+    'content',
+    'group-intro',
+    'paragraph',
+    'bullets',
+    'stats',
+    'bars',
+    'pros-cons',
+    'steps',
+    'visual',
+    'notes',
+    'note',
+    'planPreservesDraft',
+    'fallback',
+    'slide-pptx',
+    'SVG',
+    '.pptx',
+    'не удаляет слайды',
+    'только скриптом',
+  ]) {
+    assert.ok(skillBody.includes(token), `SKILL.md should include ${token}`);
+  }
+
+  for (const rel of [
+    'guide/skills/slides/scripts/guide-models.cjs',
+    'guide/commands/guide-models.md',
+    'guide/commands/guide-test-agents.md',
+    'guide/skills/slides/scripts/guide-test-agents.cjs',
+  ]) {
+    const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.equal(text.includes('slide-pptx'), false, `${rel} must not register slide-pptx`);
+  }
+  const example = JSON.parse(fs.readFileSync(path.join(ROOT, 'guide/opencode.example.json'), 'utf8'));
+  assert.deepEqual(
+    Object.keys(example.agents || {}),
+    ['slide-designer', 'slide-charts', 'slide-images'],
+    'opencode.example.json agents keys unchanged',
+  );
 });

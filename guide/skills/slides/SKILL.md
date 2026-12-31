@@ -203,3 +203,47 @@ bash "{{OPENCODE_DIR}}/skills/slides/scripts/stop.sh"
 ```
 
 Если субагент недоступен или завершился с ошибкой, Guide не блокирует ответ: графики и иллюстрации при необходимости заменяются на HTML-блоки (`bars`, `stats`, `steps`, `pros-cons`); при ошибке модели или конфигурации Guide советует выполнить `/guide-models`. Перед ответом со ссылкой Guide проверяет колоду скриптом `validate-deck.cjs`: ссылка отдаётся только при `{"ok":true}`.
+
+## Reference: экспорт в PowerPoint
+
+### Назначение
+
+Экспорт колоды в презентацию PowerPoint (`.pptx`) запускается кнопкой на странице колоды: сервер строит черновой план, передаёт задачу ИИ (служебный субагент `slide-pptx`), затем скрипт собирает `.pptx` из всех слайдов колоды, включая слайды-разделители `group-intro`. Готовый файл — `.slides/<session_id>.pptx`, план — `.slides/<session_id>.pptx.plan.json`.
+
+### Схема плана
+
+План — UTF-8 JSON: `version: 1` (строго), `slides` — массив слайдов 1..1000. Слайд: `kind` — `content` (по умолчанию) или `group-intro`, обязательный непустой `title`, необязательные `lead`, `note` (сноска слайда) и `notes` (заметки докладчика, не на слайд), необязательный `blocks`.
+
+Типы блоков:
+
+- `paragraph` — абзац (`text`);
+- `bullets` — список (`items`, `ordered`);
+- `stats` — крупные цифры (`items` с `value` и `label`);
+- `bars` — столбики (`items` с `label`, `value`, `percent` 0..100);
+- `pros-cons` — за/против (`pros` и `cons` с `title` и `items`);
+- `steps` — шаги (`items` с `num` и `text`);
+- `visual` — замена SVG в презентации (только подпись/описание `label`).
+
+Лимиты: файл плана 4 МБ, до 1000 слайдов, до 30 блоков на слайд, до 50 элементов в блоке, до 16000 символов в строке. Отдельного блока `note` нет — сноска задаётся полем `note` слайда.
+
+### Команды `export-pptx.cjs`
+
+```bash
+node "{{OPENCODE_DIR}}/skills/slides/scripts/export-pptx.cjs" plan --deck .slides/<session_id>.html --out .slides/<session_id>.pptx.plan.json
+node "{{OPENCODE_DIR}}/skills/slides/scripts/export-pptx.cjs" build --plan .slides/<session_id>.pptx.plan.json --out .slides/<session_id>.pptx
+node "{{OPENCODE_DIR}}/skills/slides/scripts/export-pptx.cjs" check --file .slides/<session_id>.pptx
+```
+
+`plan --deck` проверяет колоду и строит черновой план; `build --plan` валидирует план и собирает `.pptx` атомарно; `check --file` проверяет готовый файл. Успех — JSON в stdout (`{"ok":true,…}`), ошибка — JSON `{"error":"<CODE>"}` в stderr и код выхода 1 (коды `USAGE`, `READ_ERROR`, `INVALID_DECK`, `INVALID_PLAN`, `WRITE_ERROR`, `INVALID_PPTX`, `BUILD_FAILED`).
+
+### Сохранение содержания и серверная сборка
+
+`planPreservesDraft` — серверная проверка переработанного ИИ плана: план не удаляет слайды, не меняет их порядок, не теряет числа исходного плана, а покрытие значимых слов ≥ 0.5. Разбиение перегруженного слайда на несколько последовательных и переформулировка заголовков допустимы. Если проверка не прошла или субагент `slide-pptx` недоступен/завершился ошибкой, сервер использует `fallback` — черновой план из колоды. Кнопка экспорта пересобирает `.pptx` заново.
+
+Правило `SVG → visual`: при экспорте inline SVG не переносится; остаётся подпись/описание (`visual.label`), вложенный текст SVG не переносится. Вложенные `<text>` не выдумываются и не добавляются в план как данные.
+
+### Субагент `slide-pptx` и ограничения
+
+`slide-pptx` — служебный субагент экспорта: модель сессии, права на редактирование только `.slides/**`, без shell, субагентов и внешних инструментов. Он правит только файл плана `.slides/<id>.pptx.plan.json` и не меняет файл колоды `.html`. В `/guide-models` и `/guide-test-agents` не регистрируется.
+
+Файл `.pptx` собирается только скриптом `export-pptx.cjs` — вручную OOXML не пишется. Сервер и `build` не принимают `.pptx`, собранный иначе.
