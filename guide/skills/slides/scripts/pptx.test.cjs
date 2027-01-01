@@ -859,6 +859,144 @@ test('planPreservesDraft: unicode words and zero significant words', () => {
   assert.deepEqual(planPreservesDraft(zeroDraft, zeroCandidate), { ok: true });
 });
 
+const SVG_A = '<svg viewBox="0 0 10 10"><rect x="0" y="0" width="2" height="2"/></svg>';
+const SVG_A2 = '<svg viewBox="0 0 10 10"><rect x="0" y="0" width="3" height="3"/></svg>';
+const SVG_B = '<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="2"/></svg>';
+
+test('planPreservesDraft: rejects svg removal/change/duplication/insertion', () => {
+  const draft = planOf([
+    {
+      title: 'Диаграмма',
+      blocks: [{ type: 'visual', label: 'График', svg: SVG_A }],
+    },
+  ]);
+  const withoutSvg = planOf([
+    {
+      title: 'Диаграмма',
+      blocks: [{ type: 'visual', label: 'График' }],
+    },
+  ]);
+  assert.deepEqual(planPreservesDraft(draft, withoutSvg), {
+    ok: false,
+    reason: 'images_changed',
+  });
+
+  const changedSvg = planOf([
+    {
+      title: 'Диаграмма',
+      blocks: [{ type: 'visual', label: 'График', svg: SVG_A2 }],
+    },
+  ]);
+  assert.deepEqual(planPreservesDraft(draft, changedSvg), {
+    ok: false,
+    reason: 'images_changed',
+  });
+
+  const duplicatedSvg = planOf([
+    {
+      title: 'Диаграмма',
+      blocks: [
+        { type: 'visual', label: 'График', svg: SVG_A },
+        { type: 'visual', label: 'График', svg: SVG_A },
+      ],
+    },
+  ]);
+  assert.deepEqual(planPreservesDraft(draft, duplicatedSvg), {
+    ok: false,
+    reason: 'images_changed',
+  });
+
+  const insertedSvg = planOf([
+    {
+      title: 'Диаграмма',
+      blocks: [
+        { type: 'visual', label: 'График', svg: SVG_A },
+        { type: 'visual', label: 'График', svg: SVG_B },
+      ],
+    },
+  ]);
+  assert.deepEqual(planPreservesDraft(draft, insertedSvg), {
+    ok: false,
+    reason: 'images_changed',
+  });
+});
+
+test('planPreservesDraft: rejects svg injected into tail candidate slides', () => {
+  // Review Focus 1: tail slide not consumed by greedy loop still carries foreign svg.
+  const draft = planOf([
+    {
+      title: 'Отчёт',
+      blocks: [{ type: 'visual', label: 'График', svg: SVG_A }],
+    },
+  ]);
+  const candidate = planOf([
+    {
+      title: 'Отчёт',
+      blocks: [{ type: 'visual', label: 'График', svg: SVG_A }],
+    },
+    {
+      title: 'Отчёт',
+      blocks: [{ type: 'visual', label: 'График', svg: SVG_B }],
+    },
+  ]);
+  assert.deepEqual(planPreservesDraft(draft, candidate), {
+    ok: false,
+    reason: 'images_changed',
+  });
+});
+
+test('planPreservesDraft: accepts split slide keeping svg and reworded label', () => {
+  const draft = planOf([
+    {
+      title: 'Годовой отчёт',
+      blocks: [
+        { type: 'paragraph', text: 'Рост выручки 18' },
+        { type: 'visual', label: 'Диаграмма роста', svg: SVG_A },
+      ],
+    },
+  ]);
+  const candidate = planOf([
+    {
+      title: 'Годовой отчёт',
+      blocks: [{ type: 'paragraph', text: 'Рост выручки 18' }],
+    },
+    {
+      title: 'Диаграмма',
+      blocks: [{ type: 'visual', label: 'График выручки', svg: SVG_A }],
+    },
+  ]);
+  assert.deepEqual(planPreservesDraft(draft, candidate), { ok: true });
+});
+
+test('planPreservesDraft: svg content invisible to text checks', () => {
+  const svgWithSecrets =
+    '<svg viewBox="0 0 10 10"><text>777 секретных данных</text></svg>';
+  const draft = planOf([
+    {
+      title: 'Схема',
+      blocks: [{ type: 'visual', label: 'График', svg: svgWithSecrets }],
+    },
+  ]);
+  const candidate = planOf([
+    {
+      title: 'Схема',
+      blocks: [{ type: 'visual', label: 'График', svg: svgWithSecrets }],
+    },
+  ]);
+  assert.deepEqual(planPreservesDraft(draft, candidate), { ok: true });
+
+  // Non-string svg values are ignored when collecting multisets.
+  const rawDraft = {
+    version: 1,
+    slides: [{ title: 'Схема', blocks: [{ type: 'visual', label: 'График' }] }],
+  };
+  const rawCandidate = {
+    version: 1,
+    slides: [{ title: 'Схема', blocks: [{ type: 'visual', label: 'График', svg: 123 }] }],
+  };
+  assert.deepEqual(planPreservesDraft(rawDraft, rawCandidate), { ok: true });
+});
+
 function minimalPlan() {
   return planOf([
     {

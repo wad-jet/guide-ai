@@ -962,6 +962,30 @@ function wordCoverageOk(draftWords, groupWords) {
   return covered / total >= 0.5;
 }
 
+function collectSlideSvgMultiset(slide, target) {
+  if (!slide || typeof slide !== 'object' || !Array.isArray(slide.blocks)) return target;
+  for (const block of slide.blocks) {
+    if (!block || typeof block !== 'object') continue;
+    if (typeof block.svg === 'string') addToCounts(target, block.svg);
+  }
+  return target;
+}
+
+function collectSvgMultiset(plan) {
+  const counts = new Map();
+  if (!plan || !Array.isArray(plan.slides)) return counts;
+  for (const slide of plan.slides) collectSlideSvgMultiset(slide, counts);
+  return counts;
+}
+
+function multisetEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const [key, count] of a) {
+    if (b.get(key) !== count) return false;
+  }
+  return true;
+}
+
 function planPreservesDraft(draftPlan, candidatePlan) {
   const draftSlides =
     draftPlan && Array.isArray(draftPlan.slides) ? draftPlan.slides : [];
@@ -977,13 +1001,16 @@ function planPreservesDraft(draftPlan, candidatePlan) {
     const draftNumbers = new Map();
     const draftWords = new Map();
     addSlideTokens(draftSlide, draftNumbers, draftWords);
+    const draftSvg = collectSlideSvgMultiset(draftSlide, new Map());
     const groupNumbers = new Map();
     const groupWords = new Map();
+    const groupSvg = new Map();
     let groupLen = 0;
     let satisfied = false;
     let failure = 'word_coverage';
     while (groupLen < maxLen) {
       addSlideTokens(candidateSlides[j + groupLen], groupNumbers, groupWords);
+      collectSlideSvgMultiset(candidateSlides[j + groupLen], groupSvg);
       groupLen += 1;
       if (!numbersPreserved(draftNumbers, groupNumbers)) {
         failure = 'numbers_missing';
@@ -993,11 +1020,18 @@ function planPreservesDraft(draftPlan, candidatePlan) {
         failure = 'word_coverage';
         continue;
       }
+      if (!multisetEqual(groupSvg, draftSvg)) {
+        failure = 'images_changed';
+        continue;
+      }
       satisfied = true;
       break;
     }
     if (!satisfied) return { ok: false, reason: failure };
     j += groupLen;
+  }
+  if (!multisetEqual(collectSvgMultiset(candidatePlan), collectSvgMultiset(draftPlan))) {
+    return { ok: false, reason: 'images_changed' };
   }
   return { ok: true };
 }
