@@ -16,6 +16,7 @@ const {
   validatePptx,
   writePptxAtomic,
 } = require('./pptx.cjs');
+const { validateSvgFragment } = require('./qa.cjs');
 
 const MAX_PPTX_BYTES = 20 * 1024 * 1024;
 
@@ -256,7 +257,11 @@ test('deckHtmlToPlan: canonical deck with all blocks', () => {
         pros: { title: 'За', items: ['Плюс'] },
         cons: { title: 'Против', items: ['Минус'] },
       },
-      { type: 'visual', label: 'График' },
+      {
+        type: 'visual',
+        label: 'График',
+        svg: '<svg viewBox="0 0 10 10" aria-label="График"><text>внутри</text></svg>',
+      },
     ],
   });
   assert.equal(validatePlan(plan).ok, true);
@@ -299,8 +304,16 @@ test('deckHtmlToPlan: fallbacks, entities, inline tags, nested div, empty items'
     kind: 'content',
     title: 'Иллюстрации',
     blocks: [
-      { type: 'visual', label: 'Диаграмма' },
-      { type: 'visual', label: 'Иллюстрация' },
+      {
+        type: 'visual',
+        label: 'Диаграмма',
+        svg: '<svg viewBox="0 0 1 1"><title>Диаграмма</title><text>т</text></svg>',
+      },
+      {
+        type: 'visual',
+        label: 'Иллюстрация',
+        svg: '<svg viewBox="0 0 1 1"></svg>',
+      },
     ],
   });
 
@@ -458,6 +471,65 @@ test('deckHtmlToPlan: invalid input throws INVALID_DECK', () => {
   }
 });
 
+test('deckHtmlToPlan: visual blocks carry serialized svg', () => {
+  const source =
+    '<svg viewBox="0 0 960 420" aria-label="График"><g fill="#123456"><rect x="0" y="0" width="5" height="5"/><text>a &amp; b</text></g></svg>';
+  const plan = deckHtmlToPlan(`<section><h2>SVG</h2>${source}</section>`);
+  const block = plan.slides[0].blocks.find((b) => b.type === 'visual');
+  assert.deepEqual(block, {
+    type: 'visual',
+    label: 'График',
+    svg: '<svg viewBox="0 0 960 420" aria-label="График"><g fill="#123456"><rect x="0" y="0" width="5" height="5"/><text>a &amp; b</text></g></svg>',
+  });
+  assert.equal(block.svg.includes('xmlns'), false);
+  assert.ok(block.svg.indexOf('viewBox') < block.svg.indexOf('aria-label'));
+  assert.ok(block.svg.includes('<rect x="0" y="0" width="5" height="5"/>'));
+  assert.ok(block.svg.includes('<text>a &amp; b</text>'));
+  assert.equal(validateSvgFragment(block.svg).ok, true);
+  assert.equal(validatePlan(plan).ok, true);
+  assert.deepEqual(planPreservesDraft(plan, plan), { ok: true });
+});
+
+test('deckHtmlToPlan: svg survives truncation and long strings', () => {
+  const longText = 'а'.repeat(16001);
+  const longSvg = `<svg viewBox="0 0 10 10"><text>${longText}</text></svg>`;
+  assert.ok(Buffer.byteLength(longSvg, 'utf8') < 256 * 1024);
+  const longPlan = deckHtmlToPlan(`<section><h2>Длинный SVG</h2>${longSvg}</section>`);
+  const longBlock = longPlan.slides[0].blocks.find((b) => b.type === 'visual');
+  assert.ok(longBlock);
+  assert.equal(longBlock.svg, longSvg);
+  assert.ok(longBlock.svg.length > 16000);
+  assert.equal(validatePlan(longPlan).ok, true);
+
+  const svg =
+    '<svg viewBox="0 0 10 10" aria-label="Середина"><rect x="0" y="0" width="2" height="2"/></svg>';
+  const parts = [];
+  for (let i = 1; i <= 15; i += 1) parts.push(`<p>До ${i}</p>`);
+  parts.push(svg);
+  for (let i = 1; i <= 15; i += 1) parts.push(`<p>После ${i}</p>`);
+  const truncatedPlan = deckHtmlToPlan(`<section><h2>Много</h2>${parts.join('')}</section>`);
+  assert.equal(truncatedPlan.slides[0].blocks.length, 30);
+  const svgBlocks = truncatedPlan.slides[0].blocks.filter((b) => b.type === 'visual');
+  assert.equal(svgBlocks.length, 1);
+  assert.equal(svgBlocks[0].label, 'Середина');
+  assert.equal(svgBlocks[0].svg, svg);
+  assert.equal(validatePlan(truncatedPlan).ok, true);
+});
+
+test('deckHtmlToPlan: no svg field for non-svg visual fallbacks', () => {
+  const plan = deckHtmlToPlan(
+    '<section><h2>Только текст</h2><p>Абзац</p><ul><li>Пункт</li></ul></section>'
+  );
+  const visualBlocks = plan.slides[0].blocks.filter((b) => b.type === 'visual');
+  assert.equal(visualBlocks.length, 0);
+  const oldPlan = {
+    version: 1,
+    slides: [{ title: 'Старый', blocks: [{ type: 'visual', label: 'Подпись без svg' }] }],
+  };
+  assert.deepEqual(validatePlan(oldPlan), { ok: true });
+  assert.equal(Object.prototype.hasOwnProperty.call(oldPlan.slides[0].blocks[0], 'svg'), false);
+});
+
 test('validatePlan: valid minimal and full plans', () => {
   assert.deepEqual(validatePlan({ version: 1, slides: [{ title: 'Т', blocks: [] }] }), { ok: true });
   assert.deepEqual(validatePlan({ version: 1, slides: [{ title: 'Т' }] }), { ok: true });
@@ -574,6 +646,48 @@ test('validatePlan: rejects schema violations and limits', () => {
   const cyclicRes = validatePlan(cyclic);
   assert.equal(cyclicRes.ok, false);
   assert.equal(cyclicRes.reason, 'not_object');
+});
+
+test('validatePlan: optional svg field', () => {
+  const validSvg = '<svg viewBox="0 0 10 10"><rect x="0" y="0" width="2" height="2"/></svg>';
+  const withSvg = {
+    version: 1,
+    slides: [{ title: 'Т', blocks: [{ type: 'visual', label: 'График', svg: validSvg }] }],
+  };
+  assert.deepEqual(validatePlan(withSvg), { ok: true });
+  const withoutSvg = {
+    version: 1,
+    slides: [{ title: 'Т', blocks: [{ type: 'visual', label: 'График' }] }],
+  };
+  assert.deepEqual(validatePlan(withoutSvg), { ok: true });
+
+  const longSvg = `<svg viewBox="0 0 1 1"><text>${'а'.repeat(16001)}</text></svg>`;
+  assert.ok(longSvg.length > 16000);
+  assert.ok(Buffer.byteLength(longSvg, 'utf8') <= 256 * 1024);
+  const longPlan = {
+    version: 1,
+    slides: [{ title: 'Т', blocks: [{ type: 'visual', label: 'Длинный', svg: longSvg }] }],
+  };
+  assert.deepEqual(validatePlan(longPlan), { ok: true });
+});
+
+test('validatePlan: rejects invalid svg', () => {
+  const slideWithSvg = (svg) => ({
+    version: 1,
+    slides: [{ title: 'Т', blocks: [{ type: 'visual', label: 'График', svg }] }],
+  });
+  const cases = [
+    ['invalid_block_field', 42],
+    ['invalid_block_field', ''],
+    ['string_too_long', `<svg viewBox="0 0 1 1"><text>${'a'.repeat(256 * 1024)}</text></svg>`],
+    ['invalid_block_field', '<svg><script>x</script></svg>'],
+    ['invalid_block_field', '<div/>'],
+  ];
+  for (const [expected, svg] of cases) {
+    const res = validatePlan(slideWithSvg(svg));
+    assert.equal(res.ok, false, `expected rejection with ${expected}`);
+    assert.equal(res.reason, expected);
+  }
 });
 
 test('planPreservesDraft: accepts unchanged and split slides', () => {

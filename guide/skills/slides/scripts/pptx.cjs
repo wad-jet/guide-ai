@@ -3,13 +3,18 @@
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const { validateDeckHtml } = require('./qa.cjs');
+const {
+  validateDeckHtml,
+  validateSvgFragment,
+  decodeHtmlReferences,
+} = require('./qa.cjs');
 
 const MAX_PLAN_BYTES = 4 * 1024 * 1024;
 const MAX_SLIDES = 1000;
 const MAX_BLOCKS = 30;
 const MAX_ITEMS = 50;
 const MAX_STRING = 16000;
+const MAX_SVG_BYTES = 256 * 1024;
 const MAX_PPTX_BYTES = 20 * 1024 * 1024;
 
 const NS_P = 'http://schemas.openxmlformats.org/presentationml/2006/main';
@@ -151,8 +156,20 @@ function checkBlock(block) {
   switch (block.type) {
     case 'paragraph':
       return checkStringField(block.text);
-    case 'visual':
-      return checkStringField(block.label);
+    case 'visual': {
+      const labelRes = checkStringField(block.label);
+      if (!labelRes.ok) return labelRes;
+      if (block.svg !== undefined) {
+        if (typeof block.svg !== 'string') return { ok: false, reason: 'invalid_block_field' };
+        if (Buffer.byteLength(block.svg, 'utf8') > MAX_SVG_BYTES) {
+          return { ok: false, reason: 'string_too_long' };
+        }
+        if (!validateSvgFragment(block.svg).ok) {
+          return { ok: false, reason: 'invalid_block_field' };
+        }
+      }
+      return { ok: true };
+    }
     case 'bullets': {
       if (block.ordered !== undefined && typeof block.ordered !== 'boolean') {
         return { ok: false, reason: 'invalid_block_field' };
@@ -349,6 +366,24 @@ function parseHtmlTree(html) {
     i = lt + openMatch[0].length;
   }
   return root;
+}
+
+function serializeSvgNode(node) {
+  const attrs = [];
+  for (const [name, raw] of node.attrs) {
+    attrs.push(` ${name}="${escapeXmlAttr(decodeHtmlReferences(raw))}"`);
+  }
+  const open = `<${node.tag}${attrs.join('')}`;
+  if (node.tag !== 'svg' && node.children.length === 0) return `${open}/>`;
+  let inner = '';
+  for (const child of node.children) {
+    if (child.type === 'text') {
+      inner += escapeXmlText(decodeHtmlReferences(child.value));
+    } else if (child.type === 'element') {
+      inner += serializeSvgNode(child);
+    }
+  }
+  return `${open}>${inner}</${node.tag}>`;
 }
 
 function textContent(node) {
@@ -631,9 +666,16 @@ function handleBlockElement(node, ctx) {
     case 'div':
       parseDiv(node, ctx);
       return;
-    case 'svg':
-      ctx.blocks.push({ type: 'visual', label: extractVisualLabel(node) });
+    case 'svg': {
+      const block = { type: 'visual', label: extractVisualLabel(node) };
+      try {
+        block.svg = serializeSvgNode(node);
+      } catch {
+        // Unexpected serialization failure degrades to a label-only visual block.
+      }
+      ctx.blocks.push(block);
       return;
+    }
     default:
       walkNodes(node.children, ctx);
   }
@@ -745,6 +787,7 @@ function finalTrimStrings(plan) {
           break;
         case 'visual':
           block.label = trimString(block.label);
+          // block.svg is intentionally left verbatim (MAX_SVG_BYTES, not MAX_STRING).
           break;
         case 'bullets':
           block.items = block.items.map(trimString);
