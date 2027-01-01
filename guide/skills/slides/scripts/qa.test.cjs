@@ -256,6 +256,8 @@ test('qa exports decodeHtmlReferences', () => {
   assert.equal(decodeHtmlReferences('&#65;&amp;'), 'A&');
   assert.equal(decodeHtmlReferences('&lt;&gt;&quot;&apos;'), '<>"\'');
   assert.equal(decodeHtmlReferences('&#x41;&#66;'), 'AB');
+  assert.equal(decodeHtmlReferences('1&nbsp;000 &mdash; &laquo;x&raquo;'), '1\u00a0000 \u2014 \u00abx\u00bb');
+  assert.equal(decodeHtmlReferences('&ndash;&hellip;&times;&minus;&rarr;&larr;&deg;'), '\u2013\u2026\u00d7\u2212\u2192\u2190\u00b0');
 });
 
 test('parseAssistantEvents takes last non-empty text message and ignores tool/step', () => {

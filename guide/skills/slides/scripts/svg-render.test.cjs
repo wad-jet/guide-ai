@@ -189,14 +189,40 @@ test('renderSvgToPng: sips success writes png and cleans temp', () => {
     path.join(tempDir, 'output.png'),
   ]);
   assert.equal(path.basename(inputSvgPath), 'input.svg');
-  assert.match(svgFileContent, /^<svg[^>]*xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+  const openTag = svgFileContent.slice(0, svgFileContent.indexOf('>') + 1);
+  assert.match(openTag, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" [A-Za-z]/);
+  assert.ok(!/="[^"]*"[A-Za-z]/.test(openTag), openTag);
   assert.match(svgFileContent, /width="960"/);
   assert.match(svgFileContent, /height="480"/);
   assert.match(
     svgFileContent,
-    /^<svg[^>]*><style>text,tspan\{font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif\}<\/style>/
+    /^<svg[^>]*><style>text,tspan\{font-family:Helvetica,Arial,sans-serif\}<\/style>/
   );
   assert.equal(fs.existsSync(tempDir), false);
+});
+
+test('renderSvgToPng: width/height-first root gets single attrs and viewBox fallback', () => {
+  const svg = '<svg width="480" height="240"><rect x="0" y="0" width="10" height="10"></rect></svg>';
+  let input = '';
+  const result = renderSvgToPng(svg, {
+    platform: 'darwin',
+    existsSync: (p) => p === '/usr/bin/sips',
+    run: (command, args) => {
+      input = fs.readFileSync(args[3], 'utf8');
+      const outPath = args[args.indexOf('--out') + 1];
+      fs.writeFileSync(outPath, makeFakePng(960, 480));
+      return { status: 0 };
+    },
+  });
+  assert.equal(result.ok, true);
+  const openTag = input.slice(0, input.indexOf('>') + 1);
+  assert.match(openTag, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" /);
+  assert.ok(!/="[^"]*"[A-Za-z]/.test(openTag), openTag);
+  assert.equal((openTag.match(/(?:^|\s)width="/g) || []).length, 1);
+  assert.equal((openTag.match(/(?:^|\s)height="/g) || []).length, 1);
+  assert.match(openTag, /viewBox="0 0 480 240"/);
+  assert.match(openTag, /width="960"/);
+  assert.match(openTag, /height="480"/);
 });
 
 test('renderSvgToPng: falls back to browser when sips fails', () => {
@@ -205,6 +231,7 @@ test('renderSvgToPng: falls back to browser when sips fails', () => {
   let sipsCalls = 0;
   let chromeArgs = null;
   let tempDir = '';
+  let browserSvgContent = '';
   const result = renderSvgToPng(svg, {
     platform: 'darwin',
     existsSync: (p) =>
@@ -219,6 +246,7 @@ test('renderSvgToPng: falls back to browser when sips fails', () => {
       const shot = args.find((a) => a.startsWith('--screenshot='));
       const outPath = shot.slice('--screenshot='.length);
       tempDir = path.dirname(outPath);
+      browserSvgContent = fs.readFileSync(path.join(tempDir, 'input.svg'), 'utf8');
       fs.writeFileSync(outPath, makeFakePng(960, 480));
       return { status: 0 };
     },
@@ -226,6 +254,10 @@ test('renderSvgToPng: falls back to browser when sips fails', () => {
   assert.equal(sipsCalls, 1);
   assert.equal(result.ok, true);
   assert.equal(result.renderer, 'chrome');
+  assert.match(
+    browserSvgContent,
+    /<style>text,tspan\{font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif\}<\/style>/
+  );
   assert.ok(chromeArgs.includes('--headless=new'));
   assert.ok(chromeArgs.includes('--window-size=960,480'));
   assert.ok(chromeArgs.some((a) => a.startsWith('--screenshot=')));

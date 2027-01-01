@@ -102,6 +102,17 @@ const SVG_NAMED_ENTITIES = {
   gt: '>',
   quot: '"',
   apos: "'",
+  nbsp: '\u00a0',
+  mdash: '\u2014',
+  ndash: '\u2013',
+  laquo: '\u00ab',
+  raquo: '\u00bb',
+  hellip: '\u2026',
+  times: '\u00d7',
+  minus: '\u2212',
+  rarr: '\u2192',
+  larr: '\u2190',
+  deg: '\u00b0',
 };
 
 function decodeHtmlReferences(value) {

@@ -490,6 +490,17 @@ test('deckHtmlToPlan: visual blocks carry serialized svg', () => {
   assert.deepEqual(planPreservesDraft(plan, plan), { ok: true });
 });
 
+test('deckHtmlToPlan: named entities in svg decode instead of leaking as literals', () => {
+  const source =
+    '<svg viewBox="0 0 480 240"><text>1&nbsp;000 &mdash; &laquo;A&raquo;</text></svg>';
+  const plan = deckHtmlToPlan(`<section><h2>Entities</h2>${source}</section>`);
+  const block = plan.slides[0].blocks.find((b) => b.type === 'visual');
+  assert.ok(block && block.svg);
+  assert.equal(validateSvgFragment(block.svg).ok, true);
+  assert.ok(block.svg.includes('1\u00a0000 \u2014 \u00abA\u00bb'));
+  assert.ok(!block.svg.includes('&amp;nbsp;'));
+});
+
 test('deckHtmlToPlan: svg survives truncation and long strings', () => {
   const longText = 'а'.repeat(16001);
   const longSvg = `<svg viewBox="0 0 10 10"><text>${longText}</text></svg>`;

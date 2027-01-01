@@ -15,8 +15,13 @@ const MAX_PNG_SIDE = 4096;
 const DEFAULT_TIMEOUT_MS = 10000;
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const SVG_STYLE =
+const SVG_STYLE_BROWSER =
   '<style>text,tspan{font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}</style>';
+const SVG_STYLE_SIPS = '<style>text,tspan{font-family:Helvetica,Arial,sans-serif}</style>';
+
+function svgStyleFor(kind) {
+  return kind === 'sips' || kind === 'rsvg' ? SVG_STYLE_SIPS : SVG_STYLE_BROWSER;
+}
 
 const DARWIN_RENDERERS = [
   { id: 'sips', kind: 'sips', command: '/usr/bin/sips' },
@@ -216,16 +221,27 @@ function resolveRenderers(platform, env, existsSync = fs.existsSync) {
   return [];
 }
 
-function buildInputSvg(svg, width, height) {
+function buildInputSvg(svg, width, height, style) {
   const root = parseRootAttributes(svg);
   if (!root) return null;
-  const { rawAttrs, rootTagLength, trimmed } = root;
-  let attrs = rawAttrs.replace(/\s+(?:width|height)\s*=\s*"[^"]*"/g, '');
-  if (!/(?:^|\s)xmlns\s*=/.test(attrs)) {
-    attrs = ` xmlns="http://www.w3.org/2000/svg"${attrs}`;
+  const { attrs, rootTagLength, trimmed } = root;
+  const hasValidViewBox = parseViewBox(attrs.get('viewBox')) !== null;
+  const parts = [];
+  if (!attrs.has('xmlns')) parts.push('xmlns="http://www.w3.org/2000/svg"');
+  for (const [name, value] of attrs) {
+    if (name === 'width' || name === 'height') continue;
+    if (name === 'viewBox' && !hasValidViewBox) continue;
+    parts.push(`${name}="${value}"`);
   }
-  const openTag = `<svg${attrs} width="${width}" height="${height}">`;
-  return openTag + SVG_STYLE + trimmed.slice(rootTagLength);
+  if (!hasValidViewBox) {
+    const origWidth = parseLengthPx(attrs.get('width'));
+    const origHeight = parseLengthPx(attrs.get('height'));
+    if (origWidth === null || origHeight === null) return null;
+    parts.push(`viewBox="0 0 ${origWidth} ${origHeight}"`);
+  }
+  parts.push(`width="${width}"`, `height="${height}"`);
+  const openTag = `<svg ${parts.join(' ')}>`;
+  return openTag + style + trimmed.slice(rootTagLength);
 }
 
 function buildHtml(inputSvg, width, height) {
@@ -285,17 +301,11 @@ function renderSvgToPng(svg, options = {}) {
     );
     if (candidates.length === 0) return { ok: false, reason: 'unavailable' };
 
-    const inputSvg = buildInputSvg(svg, size.width, size.height);
-    if (inputSvg === null) return { ok: false, reason: 'failed' };
-    const html = buildHtml(inputSvg, size.width, size.height);
-
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guide-svg-'));
     const inputSvgPath = path.join(dir, 'input.svg');
     const inputHtmlPath = path.join(dir, 'input.html');
     const outputPngPath = path.join(dir, 'output.png');
     const profileDir = path.join(dir, 'profile');
-    fs.writeFileSync(inputSvgPath, inputSvg, 'utf8');
-    fs.writeFileSync(inputHtmlPath, html, 'utf8');
 
     const paths = {
       inputSvg: inputSvgPath,
@@ -306,6 +316,15 @@ function renderSvgToPng(svg, options = {}) {
 
     for (const candidate of candidates) {
       if (disabled.has(candidate.id)) continue;
+      const inputSvg = buildInputSvg(
+        svg,
+        size.width,
+        size.height,
+        svgStyleFor(candidate.kind)
+      );
+      if (inputSvg === null) return { ok: false, reason: 'failed' };
+      fs.writeFileSync(inputSvgPath, inputSvg, 'utf8');
+      fs.writeFileSync(inputHtmlPath, buildHtml(inputSvg, size.width, size.height), 'utf8');
       const now = Date.now();
       const effTimeout =
         deadline !== null ? Math.max(1, Math.min(timeoutMs, deadline - now)) : timeoutMs;
