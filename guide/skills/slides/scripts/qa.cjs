@@ -304,6 +304,39 @@ function validateDeckHtml(html) {
   return { ok: true };
 }
 
+function validateSvgFragment(svg) {
+  if (typeof svg !== 'string') return { ok: false, reason: 'not_string' };
+  if (Buffer.byteLength(svg, 'utf8') > MAX_DECK_BYTES) {
+    return { ok: false, reason: 'too_large' };
+  }
+  const t = svg.trim();
+  if (!/^<svg(\s[^<>]*)?>[\s\S]*<\/svg>$/.test(t)) {
+    return { ok: false, reason: 'invalid_svg_root' };
+  }
+  let depth = 0;
+  let rootCloseEnd = -1;
+  const svgTagRe = /<\/?svg(?:\s[^<>]*)?>/g;
+  let match;
+  while ((match = svgTagRe.exec(t)) !== null) {
+    const tag = match[0];
+    if (tag.startsWith('</')) {
+      depth -= 1;
+      if (depth < 0) return { ok: false, reason: 'invalid_svg_root' };
+      if (depth === 0) {
+        rootCloseEnd = match.index + tag.length;
+        if (rootCloseEnd !== t.length) return { ok: false, reason: 'invalid_svg_root' };
+      }
+    } else if (!/\/\s*>$/.test(tag)) {
+      depth += 1;
+    }
+  }
+  if (depth !== 0 || rootCloseEnd !== t.length) {
+    return { ok: false, reason: 'invalid_svg_root' };
+  }
+  const res = validateDeckHtml('<section>' + t + '</section>');
+  return res.ok ? { ok: true } : res;
+}
+
 function parseAssistantEvents(stdout) {
   if (typeof stdout !== 'string') return { ok: false, code: 'PARSE_ERROR' };
   const lines = stdout.split(/\r?\n/);
@@ -1512,6 +1545,8 @@ function createQaService(options) {
 
 module.exports = {
   validateDeckHtml,
+  validateSvgFragment,
+  decodeHtmlReferences,
   parseAssistantEvents,
   buildPrompt,
   compactTitle,

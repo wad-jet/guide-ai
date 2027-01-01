@@ -8,6 +8,7 @@ const path = require('node:path');
 
 const {
   validateDeckHtml,
+  validateSvgFragment,
   parseAssistantEvents,
   buildPrompt,
   compactTitle,
@@ -154,6 +155,107 @@ test('validateDeckHtml rejects unsafe or oversized content', () => {
     'plain text',
   ]) assert.equal(validateDeckHtml(html).ok, false, html);
   assert.equal(validateDeckHtml('<section><p>' + 'x'.repeat(257 * 1024) + '</p></section>').ok, false);
+});
+
+test('validateSvgFragment: accepts valid fragments', () => {
+  assert.equal(validateSvgFragment('<svg viewBox="0 0 960 420" aria-label="График"><defs><linearGradient id="g1"><stop offset="0" stop-color="#fff"/></linearGradient></defs><rect x="0" y="0" width="10" height="10" fill="url(#g1)"/><text x="1" y="2">Продажи &#171;Q1&#187;</text></svg>').ok, true);
+  assert.deepEqual(
+    validateSvgFragment('  \n<svg viewBox="0 0 10 10"><title>Заголовок</title><g><path d="M0 0 L1 1"/><g><circle cx="1" cy="1" r="1"/></g></g></svg>\n'),
+    { ok: true }
+  );
+});
+
+test('validateSvgFragment: rejects invalid fragments', () => {
+  for (const nonString of [null, undefined, 123, {}, [], Buffer.from('<svg></svg>')]) {
+    assert.deepEqual(validateSvgFragment(nonString), { ok: false, reason: 'not_string' });
+  }
+  const tooLarge = '<svg viewBox="0 0 1 1">' + 'x'.repeat(256 * 1024) + '</svg>';
+  assert.deepEqual(validateSvgFragment(tooLarge), { ok: false, reason: 'too_large' });
+
+  const structural = [
+    '',
+    '   ',
+    '<svg viewBox="0 0 10 10"></svg><svg viewBox="0 0 10 10"></svg>',
+    'before<svg viewBox="0 0 10 10"></svg>',
+    '<svg viewBox="0 0 10 10"></svg>after',
+    '<div><svg viewBox="0 0 10 10"></svg></div>',
+    '<rect x="0" y="0" width="1" height="1"/>',
+    '<svg viewBox="0 0 10 10"><rect x="0" y="0"/>',
+    '<svg viewBox="0 0 10 10" />',
+  ];
+  for (const fragment of structural) {
+    assert.deepEqual(validateSvgFragment(fragment), { ok: false, reason: 'invalid_svg_root' }, fragment);
+  }
+
+  const content = [
+    '<svg><script>alert(1)</script></svg>',
+    '<svg><rect onload="x()" x="0" y="0"/></svg>',
+    '<svg><rect style="fill:red" x="0" y="0"/></svg>',
+    '<svg><rect class="x" x="0" y="0"/></svg>',
+    '<svg><use href="#a"/></svg>',
+    '<svg><image href="#a"/></svg>',
+    '<svg><foreignObject></foreignObject></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>',
+    '<svg><rect fill="https://evil.test/x" x="0" y="0"/></svg>',
+    '<svg><rect fill="data:image/png;base64,AA" x="0" y="0"/></svg>',
+    '<svg><rect fill="javascript:alert(1)" x="0" y="0"/></svg>',
+    '<svg><rect fill="url(http://evil.test/x)" x="0" y="0"/></svg>',
+    '<svg><rect fill="url(something)" x="0" y="0"/></svg>',
+    '<svg><rect id="dup" x="0" y="0"/><circle id="dup" cx="1" cy="1" r="1"/></svg>',
+    '<svg viewBox="0 0 10 10"><svg viewBox="0 0 1 1"></svg></svg>',
+    '<svg viewBox="0 0 10 10"><g></svg>',
+  ];
+  for (const fragment of content) {
+    const result = validateSvgFragment(fragment);
+    assert.equal(result.ok, false, fragment);
+    assert.equal(typeof result.reason, 'string', fragment);
+    assert.match(result.reason, /^[a-z_]+$/, fragment);
+  }
+  assert.equal(validateSvgFragment('<svg viewBox="0 0 10 10"><svg viewBox="0 0 1 1"></svg></svg>').reason, 'nested_svg');
+});
+
+test('validateSvgFragment: parity with validateDeckHtml svg rules', () => {
+  const fragments = [
+    '<svg viewBox="0 0 960 420" aria-label="График"><defs><linearGradient id="g1"><stop offset="0" stop-color="#fff"/></linearGradient></defs><rect x="0" y="0" width="10" height="10" fill="url(#g1)"/><text x="1" y="2">Продажи &#171;Q1&#187;</text></svg>',
+    '<svg viewBox="0 0 10 10"><title>Заголовок</title><g><path d="M0 0 L1 1"/></g></svg>',
+    '<svg><script>alert(1)</script></svg>',
+    '<svg><rect onload="x()" x="0" y="0"/></svg>',
+    '<svg><rect style="fill:red" x="0" y="0"/></svg>',
+    '<svg><rect class="x" x="0" y="0"/></svg>',
+    '<svg><use href="#a"/></svg>',
+    '<svg><image href="#a"/></svg>',
+    '<svg><foreignObject></foreignObject></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>',
+    '<svg><rect fill="https://evil.test/x" x="0" y="0"/></svg>',
+    '<svg><rect fill="data:image/png;base64,AA" x="0" y="0"/></svg>',
+    '<svg><rect fill="javascript:alert(1)" x="0" y="0"/></svg>',
+    '<svg><rect fill="url(http://evil.test/x)" x="0" y="0"/></svg>',
+    '<svg><rect id="dup" x="0" y="0"/><circle id="dup" cx="1" cy="1" r="1"/></svg>',
+    '<svg viewBox="0 0 10 10"><svg viewBox="0 0 1 1"></svg></svg>',
+    '<svg viewBox="0 0 10 10"><g></svg>',
+    '<svg viewBox="0 0 10 10"><rect bogus="1" x="0" y="0"/></svg>',
+  ];
+  let compared = 0;
+  for (const svg of fragments) {
+    const fragment = validateSvgFragment(svg);
+    const wrapped = validateDeckHtml('<section>' + svg + '</section>');
+    if (fragment.reason === 'invalid_svg_root') {
+      assert.equal(fragment.ok, false, svg);
+      continue;
+    }
+    compared += 1;
+    assert.equal(fragment.ok, wrapped.ok, svg);
+    if (!wrapped.ok) assert.equal(fragment.reason, wrapped.reason, svg);
+  }
+  assert.equal(compared, fragments.length);
+});
+
+test('qa exports decodeHtmlReferences', () => {
+  const { decodeHtmlReferences } = require('./qa.cjs');
+  assert.equal(decodeHtmlReferences('a&colon;b&sol;c&lpar;d&rpar;e&bsol;f'), 'a:b/c(d)e\\f');
+  assert.equal(decodeHtmlReferences('&#65;&amp;'), 'A&');
+  assert.equal(decodeHtmlReferences('&lt;&gt;&quot;&apos;'), '<>"\'');
+  assert.equal(decodeHtmlReferences('&#x41;&#66;'), 'AB');
 });
 
 test('parseAssistantEvents takes last non-empty text message and ignores tool/step', () => {
