@@ -230,3 +230,45 @@ test('check: valid pptx ok, broken or missing file fails', () => {
   assertError(runCli(['check', '--file', outPath, '--x', 'a']), 'USAGE');
   assertError(runCli(['check']), 'USAGE');
 });
+
+const SVG_DECK =
+  '<section><h2>Иллюстрация</h2>' +
+  '<svg viewBox="0 0 10 10" aria-label="Схема"><rect x="0" y="0" width="2" height="2"/></svg>' +
+  '<p class="lead">Мысль</p></section>';
+
+test('plan: visual svg present in json plan', () => {
+  const dir = makeTmp();
+  const deckPath = path.join(dir, 'deck.html');
+  const planPath = path.join(dir, 'plan.json');
+  fs.writeFileSync(deckPath, SVG_DECK);
+
+  const res = runCli(['plan', '--deck', deckPath, '--out', planPath]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stderr, '');
+
+  const plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
+  assert.equal(plan.slides[0].blocks[0].type, 'visual');
+  assert.equal(typeof plan.slides[0].blocks[0].svg, 'string');
+  assert.ok(plan.slides[0].blocks[0].svg.includes('<svg viewBox="0 0 10 10"'));
+});
+
+test('build: plan with svg builds and check accepts', () => {
+  const dir = makeTmp();
+  const deckPath = path.join(dir, 'deck.html');
+  const planPath = path.join(dir, 'plan.json');
+  const outPath = path.join(dir, 'deck.pptx');
+  fs.writeFileSync(deckPath, SVG_DECK);
+
+  const planRes = runCli(['plan', '--deck', deckPath, '--out', planPath]);
+  assert.equal(planRes.code, 0, planRes.stderr);
+
+  const buildRes = runCli(['build', '--plan', planPath, '--out', outPath]);
+  assert.equal(buildRes.code, 0, buildRes.stderr);
+  assert.equal(buildRes.stderr, '');
+  assert.deepEqual(JSON.parse(buildRes.stdout), { ok: true, out: outPath, slides: 1 });
+
+  const checkRes = runCli(['check', '--file', outPath]);
+  assert.equal(checkRes.code, 0, checkRes.stderr);
+  assert.equal(checkRes.stderr, '');
+  assert.deepEqual(JSON.parse(checkRes.stdout), { ok: true });
+});

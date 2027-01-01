@@ -4716,3 +4716,10 @@ test('template export pptx static contract', () => {
     'keydown handler must keep isTypingTarget guard'
   );
 });
+
+test('static: export prompt protects visual svg field', () => {
+  const src = fs.readFileSync(SERVER_PATH, 'utf8');
+  assert.ok(src.includes('не изменяй, не удаляй и не добавляй'), 'prompt should protect svg');
+  assert.ok(src.includes('изображения (svg)'), 'prompt should mention svg preservation');
+  assert.equal(src.includes('подпись/описание вместо SVG'), false, 'old phrase removed');
+});
