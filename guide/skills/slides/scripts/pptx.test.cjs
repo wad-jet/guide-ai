@@ -1896,3 +1896,333 @@ test('buildPptx: long paragraph and bullets stay within bounds without zero-heig
     }
   }
 });
+
+function partsFromZipBuffer(buf) {
+  const entries = readZip(buf);
+  const parts = new Map();
+  for (const [name, entry] of entries) parts.set(name, entry.data);
+  return parts;
+}
+
+function svgFixture(id) {
+  return `<svg viewBox="0 0 960 420" aria-label="Иллюстрация"><rect x="0" y="0" width="${id}" height="10"/></svg>`;
+}
+
+function fakeRender(w, h, calls = null) {
+  return (svg, opts) => {
+    if (Array.isArray(calls)) calls.push({ svg, opts });
+    return { ok: true, png: makeFakePng(w, h), renderer: 'sips' };
+  };
+}
+
+function picBoxesFromXml(xml) {
+  const boxes = [];
+  const re = /<p:pic>([\s\S]*?)<\/p:pic>/g;
+  let match = re.exec(xml);
+  while (match) {
+    const body = match[1];
+    const box = /<a:off x="(-?\d+)" y="(-?\d+)"\/><a:ext cx="(-?\d+)" cy="(-?\d+)"\/>/.exec(body);
+    if (box) {
+      boxes.push({
+        x: Number(box[1]),
+        y: Number(box[2]),
+        cx: Number(box[3]),
+        cy: Number(box[4]),
+        body,
+      });
+    }
+    match = re.exec(xml);
+  }
+  return boxes;
+}
+
+test('buildPptx: embeds rendered svg as native picture', () => {
+  const label = 'График & "схема"';
+  const svg = svgFixture(1);
+  const plan = planOf([
+    {
+      kind: 'content',
+      title: 'Слайд с картинкой',
+      blocks: [{ type: 'visual', label, svg }],
+    },
+  ]);
+  const calls = [];
+  const png = makeFakePng(1920, 840);
+  const buf = buildPptx(plan, {
+    renderSvg: (inputSvg, opts) => {
+      calls.push({ svg: inputSvg, opts });
+      return { ok: true, png, renderer: 'sips' };
+    },
+  });
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  const parts = partsFromZipBuffer(buf);
+  assert.ok(parts.has('ppt/media/image1.png'));
+  assert.deepEqual(parts.get('ppt/media/image1.png'), png);
+
+  const xml = xmlText(parts, 'ppt/slides/slide1.xml');
+  assert.ok(xml.includes('<p:pic>'));
+  assert.ok(xml.includes('r:embed="rId2"'));
+  const escapedLabel = 'График &amp; &quot;схема&quot;';
+  assert.ok(xml.includes(`<p:cNvPr id="3" name="Picture 3" descr="${escapedLabel}"/>`));
+  assert.equal(xml.includes(`<a:t>${escapedLabel}</a:t>`), false);
+  assert.equal(xml.includes(`<a:t>${label}</a:t>`), false);
+  assert.equal(xml.includes('<a:hlinkClick'), false);
+  assert.equal(xml.includes('r:link'), false);
+  assert.equal(xml.includes('srcRect'), false);
+
+  const rels = xmlText(parts, 'ppt/slides/_rels/slide1.xml.rels');
+  assert.ok(rels.includes(`Type="${IMAGE_REL_TYPE}"`));
+  assert.ok(rels.includes('Target="../media/image1.png"'));
+  const ct = xmlText(parts, '[Content_Types].xml');
+  assert.ok(ct.includes('<Default Extension="png" ContentType="image/png"/>'));
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].svg, svg);
+});
+
+test('buildPptx: dedupes identical svg to one media file', () => {
+  const svg = svgFixture(1);
+  const plan = planOf([
+    { kind: 'content', title: 'Первый', blocks: [{ type: 'visual', label: 'Подпись A', svg }] },
+    { kind: 'content', title: 'Второй', blocks: [{ type: 'visual', label: 'Подпись B', svg }] },
+  ]);
+  const calls = [];
+  const buf = buildPptx(plan, { renderSvg: fakeRender(1920, 840, calls) });
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  assert.equal(calls.length, 1);
+
+  const parts = partsFromZipBuffer(buf);
+  const mediaNames = [...parts.keys()].filter((n) => n.startsWith('ppt/media/'));
+  assert.deepEqual(mediaNames, ['ppt/media/image1.png']);
+  for (const idx of [1, 2]) {
+    const xml = xmlText(parts, `ppt/slides/slide${idx}.xml`);
+    assert.equal((xml.match(/<p:pic>/g) || []).length, 1);
+    const rels = xmlText(parts, `ppt/slides/_rels/slide${idx}.xml.rels`);
+    assert.ok(rels.includes('Target="../media/image1.png"'));
+  }
+  assert.ok(xmlText(parts, 'ppt/slides/slide1.xml').includes('descr="Подпись A"'));
+  assert.ok(xmlText(parts, 'ppt/slides/slide2.xml').includes('descr="Подпись B"'));
+});
+
+test('buildPptx: render failure or exception keeps label card', () => {
+  const plan = planOf([
+    { kind: 'content', title: 'Первый', blocks: [{ type: 'visual', label: 'Подпись А', svg: svgFixture(1) }] },
+    { kind: 'content', title: 'Второй', blocks: [{ type: 'visual', label: 'Подпись Б', svg: svgFixture(2) }] },
+  ]);
+  let calls = 0;
+  const buf = buildPptx(plan, {
+    renderSvg: (svg) => {
+      calls += 1;
+      if (svg === svgFixture(1)) return { ok: false, reason: 'failed' };
+      throw new Error('boom');
+    },
+  });
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  assert.equal(calls, 2);
+  const parts = partsFromZipBuffer(buf);
+  assert.equal([...parts.keys()].some((n) => n.startsWith('ppt/media/')), false);
+  assert.equal(xmlText(parts, 'ppt/slides/slide1.xml').includes('<p:pic'), false);
+  assert.equal(xmlText(parts, 'ppt/slides/slide2.xml').includes('<p:pic'), false);
+  assert.ok(xmlText(parts, 'ppt/slides/slide1.xml').includes('<a:t>Подпись А</a:t>'));
+  assert.ok(xmlText(parts, 'ppt/slides/slide2.xml').includes('<a:t>Подпись Б</a:t>'));
+});
+
+test('buildPptx: partial rendering mixes pictures and cards', () => {
+  const plan = planOf([
+    { kind: 'content', title: 'Первый', blocks: [{ type: 'visual', label: 'Подпись А', svg: svgFixture(1) }] },
+    { kind: 'content', title: 'Второй', blocks: [{ type: 'visual', label: 'Подпись Б', svg: svgFixture(2) }] },
+  ]);
+  const buf = buildPptx(plan, {
+    renderSvg: (svg) => {
+      if (svg === svgFixture(1)) return { ok: true, png: makeFakePng(1920, 840), renderer: 'sips' };
+      return { ok: false, reason: 'failed' };
+    },
+  });
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  const parts = partsFromZipBuffer(buf);
+  assert.deepEqual(
+    [...parts.keys()].filter((n) => n.startsWith('ppt/media/')),
+    ['ppt/media/image1.png']
+  );
+  assert.ok(xmlText(parts, 'ppt/slides/slide1.xml').includes('<p:pic>'));
+  assert.equal(xmlText(parts, 'ppt/slides/slide2.xml').includes('<p:pic'), false);
+  assert.ok(xmlText(parts, 'ppt/slides/slide2.xml').includes('<a:t>Подпись Б</a:t>'));
+});
+
+test('buildPptx: oversized or invalid png from renderer → label card', () => {
+  const oversized = Buffer.concat([makeFakePng(800, 600), Buffer.alloc(5 * 1024 * 1024)]);
+  const broken = Buffer.from('broken-png-data-broken-png-data', 'utf8');
+  const plan = planOf([
+    { kind: 'content', title: 'Первый', blocks: [{ type: 'visual', label: 'Подпись А', svg: svgFixture(1) }] },
+    { kind: 'content', title: 'Второй', blocks: [{ type: 'visual', label: 'Подпись Б', svg: svgFixture(2) }] },
+  ]);
+  let calls = 0;
+  const buf = buildPptx(plan, {
+    renderSvg: (svg) => {
+      calls += 1;
+      if (svg === svgFixture(1)) return { ok: true, png: oversized, renderer: 'sips' };
+      return { ok: true, png: broken, renderer: 'sips' };
+    },
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  const parts = partsFromZipBuffer(buf);
+  assert.equal([...parts.keys()].some((n) => n.startsWith('ppt/media/')), false);
+  assert.equal(xmlText(parts, 'ppt/slides/slide1.xml').includes('<p:pic'), false);
+  assert.equal(xmlText(parts, 'ppt/slides/slide2.xml').includes('<p:pic'), false);
+  assert.ok(xmlText(parts, 'ppt/slides/slide1.xml').includes('<a:t>Подпись А</a:t>'));
+  assert.ok(xmlText(parts, 'ppt/slides/slide2.xml').includes('<a:t>Подпись Б</a:t>'));
+});
+
+test('buildPptx: media budget and render cap degrade to labels', () => {
+  // Budget: each PNG is <= MAX_IMAGE_BYTES (5MB), so exceeding the 12MB
+  // cumulative budget requires a third valid PNG; the first two are kept.
+  const chunkBytes = 4.5 * 1024 * 1024;
+  const chunkPng = Buffer.concat([makeFakePng(800, 600), Buffer.alloc(chunkBytes - 24)]);
+  const budgetPlan = planOf([
+    { kind: 'content', title: 'Первый', blocks: [{ type: 'visual', label: 'Бюджет 1', svg: svgFixture(1) }] },
+    { kind: 'content', title: 'Второй', blocks: [{ type: 'visual', label: 'Бюджет 2', svg: svgFixture(2) }] },
+    { kind: 'content', title: 'Третий', blocks: [{ type: 'visual', label: 'Бюджет 3', svg: svgFixture(3) }] },
+  ]);
+  let budgetCalls = 0;
+  const budgetBuf = buildPptx(budgetPlan, {
+    renderSvg: () => {
+      budgetCalls += 1;
+      return { ok: true, png: chunkPng, renderer: 'sips' };
+    },
+  });
+  assert.equal(budgetCalls, 3);
+  assert.deepEqual(validatePptx(budgetBuf), { ok: true });
+  const budgetParts = partsFromZipBuffer(budgetBuf);
+  assert.deepEqual(
+    [...budgetParts.keys()].filter((n) => n.startsWith('ppt/media/')).sort(),
+    ['ppt/media/image1.png', 'ppt/media/image2.png']
+  );
+  assert.ok(xmlText(budgetParts, 'ppt/slides/slide1.xml').includes('<p:pic>'));
+  assert.ok(xmlText(budgetParts, 'ppt/slides/slide2.xml').includes('<p:pic>'));
+  assert.equal(xmlText(budgetParts, 'ppt/slides/slide3.xml').includes('<p:pic'), false);
+  assert.ok(xmlText(budgetParts, 'ppt/slides/slide3.xml').includes('<a:t>Бюджет 3</a:t>'));
+
+  // Render cap: 101 unique SVGs, only the first 100 are rendered.
+  const slides = [];
+  let counter = 0;
+  for (let s = 0; s < 4; s += 1) {
+    const blocks = [];
+    const count = s === 3 ? 11 : 30;
+    for (let b = 0; b < count; b += 1) {
+      counter += 1;
+      blocks.push({ type: 'visual', label: `Кадр ${counter}`, svg: svgFixture(counter) });
+    }
+    slides.push({ kind: 'content', title: `Слайд ${s + 1}`, blocks });
+  }
+  assert.equal(counter, 101);
+  const capPlan = planOf(slides);
+  const capCalls = [];
+  const capBuf = buildPptx(capPlan, { renderSvg: fakeRender(1920, 840, capCalls) });
+  assert.equal(capCalls.length, 100);
+  assert.deepEqual(validatePptx(capBuf), { ok: true });
+  const capParts = partsFromZipBuffer(capBuf);
+  const capMedia = [...capParts.keys()].filter((n) => n.startsWith('ppt/media/'));
+  assert.equal(capMedia.length, 100);
+  assert.ok(capParts.has('ppt/media/image100.png'));
+  assert.equal(capParts.has('ppt/media/image101.png'), false);
+  let picCount = 0;
+  for (let i = 1; i <= 4; i += 1) {
+    const xml = xmlText(capParts, `ppt/slides/slide${i}.xml`);
+    picCount += (xml.match(/<p:pic>/g) || []).length;
+  }
+  assert.equal(picCount, 100);
+  const lastXml = xmlText(capParts, 'ppt/slides/slide4.xml');
+  assert.equal((lastXml.match(/<p:pic>/g) || []).length, 10);
+  assert.ok(lastXml.includes('<a:t>Кадр 101</a:t>'));
+});
+
+test('buildPptx passes shared deadline and disabled set to renderer', () => {
+  const plan = planOf([
+    { kind: 'content', title: 'Первый', blocks: [{ type: 'visual', label: 'А', svg: svgFixture(1) }] },
+    { kind: 'content', title: 'Второй', blocks: [{ type: 'visual', label: 'Б', svg: svgFixture(2) }] },
+  ]);
+  const seen = [];
+  const before = Date.now();
+  const buf = buildPptx(plan, {
+    renderSvg: (svg, opts) => {
+      seen.push({ deadline: opts.deadline, disabled: opts.disabled, sizeBefore: opts.disabled.size });
+      opts.disabled.add('sips');
+      return { ok: false, reason: 'failed' };
+    },
+  });
+  const after = Date.now();
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  assert.equal(seen.length, 2);
+  assert.equal(typeof seen[0].deadline, 'number');
+  assert.ok(seen[0].deadline >= before + 60000, 'deadline >= build start + 60000');
+  assert.ok(seen[0].deadline <= after + 60000, 'deadline <= build end + 60000');
+  assert.equal(seen[1].deadline, seen[0].deadline);
+  assert.ok(seen[0].disabled instanceof Set);
+  assert.equal(seen[0].disabled, seen[1].disabled);
+  assert.equal(seen[0].sizeBefore, 0);
+  assert.equal(seen[1].sizeBefore, 1);
+  assert.ok(seen[1].disabled.has('sips'));
+});
+
+test('buildPptx: picture layout stays in bounds with preserved aspect', () => {
+  const plan = planOf([
+    {
+      kind: 'content',
+      title: 'Картинка',
+      blocks: [{ type: 'visual', label: 'Схема', svg: svgFixture(1) }],
+    },
+  ]);
+  const buf = buildPptx(plan, { renderSvg: fakeRender(1920, 840) });
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  const parts = partsFromZipBuffer(buf);
+  const boxes = picBoxesFromXml(xmlText(parts, 'ppt/slides/slide1.xml'));
+  assert.equal(boxes.length, 1);
+  const { x, y, cx, cy } = boxes[0];
+  for (const value of [x, y, cx, cy]) assert.ok(Number.isInteger(value));
+  assert.ok(x >= 0, `x >= 0 (${x})`);
+  assert.ok(y >= 0, `y >= 0 (${y})`);
+  assert.ok(cx > 0 && cy > 0, `cx/cy > 0 (${cx}/${cy})`);
+  assert.ok(x + cx <= SLIDE_W, `x+cx <= ${SLIDE_W} (${x + cx})`);
+  assert.ok(y + cy <= SLIDE_H, `y+cy <= ${SLIDE_H} (${y + cy})`);
+  assert.ok(
+    Math.abs(cx - (1920 * cy) / 840) <= 1,
+    `aspect preserved: cx=${cx}, cy=${cy}`
+  );
+});
+
+test('buildPptx: plan without svg produces package without media', () => {
+  const plan = allBlocksPlan();
+  const buf = buildPptx(plan);
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  const parts = partsFromZipBuffer(buf);
+  assert.equal([...parts.keys()].some((n) => n.startsWith('ppt/media/')), false);
+  for (const name of parts.keys()) {
+    if (/^ppt\/slides\/slide\d+\.xml$/.test(name)) {
+      assert.equal(xmlText(parts, name).includes('<p:pic'), false);
+    }
+  }
+  assert.equal(xmlText(parts, '[Content_Types].xml').includes('Extension="png"'), false);
+
+  const invalidPlan = {
+    version: 1,
+    slides: [
+      {
+        title: 'Т',
+        blocks: [{ type: 'visual', label: 'График', svg: '<svg><script>alert(1)</script></svg>' }],
+      },
+    ],
+  };
+  let calls = 0;
+  assert.throws(
+    () =>
+      buildPptx(invalidPlan, {
+        renderSvg: () => {
+          calls += 1;
+          return { ok: true, png: makeFakePng(1920, 840), renderer: 'sips' };
+        },
+      }),
+    (e) => e instanceof PptxError && e.code === 'INVALID_PLAN'
+  );
+  assert.equal(calls, 0);
+});

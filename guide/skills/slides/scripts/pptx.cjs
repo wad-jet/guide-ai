@@ -8,7 +8,7 @@ const {
   validateSvgFragment,
   decodeHtmlReferences,
 } = require('./qa.cjs');
-const { parsePngSize } = require('./svg-render.cjs');
+const { parsePngSize, renderSvgToPng } = require('./svg-render.cjs');
 
 const MAX_PLAN_BYTES = 4 * 1024 * 1024;
 const MAX_SLIDES = 1000;
@@ -18,6 +18,9 @@ const MAX_STRING = 16000;
 const MAX_SVG_BYTES = 256 * 1024;
 const MAX_PPTX_BYTES = 20 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_PPTX_IMAGES = 100;
+const MAX_MEDIA_BYTES = 12 * 1024 * 1024;
+const TOTAL_RENDER_BUDGET_MS = 60000;
 
 const NS_P = 'http://schemas.openxmlformats.org/presentationml/2006/main';
 const NS_A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
@@ -65,6 +68,7 @@ const SLIDE_H = 6858000;
 const MARGIN_X = 548640;
 const MARGIN_Y = 457200;
 const CONTENT_W = SLIDE_W - 2 * MARGIN_X;
+const MAX_VISUAL_H = Math.round((SLIDE_H - 2 * MARGIN_Y) * 0.6);
 const GAP = 137160;
 const TEXT_INSET_X = 91440;
 const MIN_FONT_SZ = 1200;
@@ -1420,12 +1424,15 @@ function buildRelsXml(rels) {
   return `${XML_DECL}<Relationships xmlns="${NS_REL}">${body}</Relationships>`;
 }
 
-function buildContentTypes(slideCount, hasNotes, notesIndexes) {
+function buildContentTypes(slideCount, hasNotes, notesIndexes, hasImages = false) {
   const items = [];
   items.push(
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
   );
   items.push('<Default Extension="xml" ContentType="application/xml"/>');
+  if (hasImages) {
+    items.push('<Default Extension="png" ContentType="image/png"/>');
+  }
   const override = (partName, contentType) => {
     items.push(`<Override PartName="${partName}" ContentType="${contentType}"/>`);
   };
@@ -1626,7 +1633,7 @@ function buildNotesSlideRels(slideIndex) {
   ]);
 }
 
-function buildSlideRels(slideIndex, hasNotes) {
+function buildSlideRels(slideIndex, hasNotes, mediaIndexes = []) {
   const rels = [
     { id: 'rId1', type: REL_TYPES.slideLayout, target: '../slideLayouts/slideLayout1.xml' },
   ];
@@ -1637,7 +1644,20 @@ function buildSlideRels(slideIndex, hasNotes) {
       target: `../notesSlides/notesSlide${slideIndex}.xml`,
     });
   }
-  return buildRelsXml(rels);
+  const rIdByMedia = new Map();
+  let nextRelId = hasNotes ? 3 : 2;
+  for (const mediaIndex of mediaIndexes) {
+    if (rIdByMedia.has(mediaIndex)) continue;
+    const id = `rId${nextRelId}`;
+    nextRelId += 1;
+    rels.push({
+      id,
+      type: REL_TYPES.image,
+      target: `../media/image${mediaIndex}.png`,
+    });
+    rIdByMedia.set(mediaIndex, id);
+  }
+  return { xml: buildRelsXml(rels), rIdByMedia };
 }
 
 function buildPackageRelsXml() {
@@ -1980,7 +2000,35 @@ function makeVisual(block) {
   };
 }
 
-function makeBlockItems(block) {
+function makePicture(block, info) {
+  return {
+    height(scale, w) {
+      const baseH = Math.min(
+        Math.round((w * info.heightPx) / info.widthPx),
+        MAX_VISUAL_H
+      );
+      return Math.max(1, Math.round(baseH * scale));
+    },
+    emit(x, y, w, h, scale, out) {
+      const k = Math.min(w / info.widthPx, h / info.heightPx);
+      const drawW = Math.round(info.widthPx * k);
+      const drawH = Math.round(info.heightPx * k);
+      const drawX = x + Math.round((w - drawW) / 2);
+      const drawY = y + Math.round((h - drawH) / 2);
+      out.push({
+        kind: 'picture',
+        x: drawX,
+        y: drawY,
+        cx: drawW,
+        cy: drawH,
+        mediaIndex: info.mediaIndex,
+        label: info.label,
+      });
+    },
+  };
+}
+
+function makeBlockItems(block, imageInfo) {
   switch (block.type) {
     case 'paragraph':
       return [makeTextItem(block.text, 1600, PALETTE.text, false)];
@@ -1997,13 +2045,13 @@ function makeBlockItems(block) {
     case 'pros-cons':
       return [makeProsCons(block)];
     case 'visual':
-      return [makeVisual(block)];
+      return [imageInfo ? makePicture(block, imageInfo) : makeVisual(block)];
     default:
       return [];
   }
 }
 
-function buildSlideShapes(slide) {
+function buildSlideShapes(slide, images) {
   const shapes = [];
   if (slide.kind === 'group-intro') {
     shapes.push({
@@ -2020,8 +2068,10 @@ function buildSlideShapes(slide) {
     items.push(makeTextItem(slide.lead, 1800, PALETTE.accent, true));
   }
   if (Array.isArray(slide.blocks)) {
-    for (const block of slide.blocks) {
-      for (const item of makeBlockItems(block)) items.push(item);
+    for (let blockIdx = 0; blockIdx < slide.blocks.length; blockIdx += 1) {
+      const block = slide.blocks[blockIdx];
+      const info = images instanceof Map ? images.get(blockIdx) : undefined;
+      for (const item of makeBlockItems(block, info)) items.push(item);
     }
   }
 
@@ -2128,8 +2178,28 @@ function renderShape(shape, id) {
   return parts.join('');
 }
 
-function buildSlideXml(slide) {
-  const shapes = buildSlideShapes(slide).filter(
+function renderPicture(pic, id, rId) {
+  return (
+    '<p:pic>' +
+    '<p:nvPicPr>' +
+    `<p:cNvPr id="${id}" name="Picture ${id}" descr="${escapeXmlAttr(pic.label)}"/>` +
+    '<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>' +
+    '<p:nvPr/>' +
+    '</p:nvPicPr>' +
+    '<p:blipFill>' +
+    `<a:blip r:embed="${escapeXmlAttr(rId)}"/>` +
+    '<a:stretch><a:fillRect/></a:stretch>' +
+    '</p:blipFill>' +
+    '<p:spPr>' +
+    `<a:xfrm><a:off x="${pic.x}" y="${pic.y}"/><a:ext cx="${pic.cx}" cy="${pic.cy}"/></a:xfrm>` +
+    '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>' +
+    '</p:spPr>' +
+    '</p:pic>'
+  );
+}
+
+function buildSlideXml(slide, images, rIdByMedia) {
+  const shapes = buildSlideShapes(slide, images).filter(
     (shape) =>
       shape.cx > 0 &&
       shape.cy > 0 &&
@@ -2140,7 +2210,14 @@ function buildSlideXml(slide) {
   );
   let shapeXml = '';
   for (let i = 0; i < shapes.length; i += 1) {
-    shapeXml += renderShape(shapes[i], i + 2);
+    const shape = shapes[i];
+    const id = i + 2;
+    if (shape.kind === 'picture') {
+      const rId = rIdByMedia instanceof Map ? rIdByMedia.get(shape.mediaIndex) : undefined;
+      shapeXml += renderPicture(shape, id, rId);
+    } else {
+      shapeXml += renderShape(shape, id);
+    }
   }
   return (
     `${XML_DECL}<p:sld xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}">` +
@@ -2150,11 +2227,99 @@ function buildSlideXml(slide) {
   );
 }
 
-function buildPackageParts(plan) {
+function prepareImages(plan, renderSvg, shared = {}) {
+  const render = typeof renderSvg === 'function' ? renderSvg : renderSvgToPng;
+  const deadline =
+    shared && typeof shared.deadline === 'number' && Number.isFinite(shared.deadline)
+      ? shared.deadline
+      : Date.now() + TOTAL_RENDER_BUDGET_MS;
+  const disabled = shared && shared.disabled instanceof Set ? shared.disabled : new Set();
+  const media = [];
+  const images = new Map();
+  const cache = new Map();
+  let attempts = 0;
+  let mediaBytes = 0;
+  const slides = plan && Array.isArray(plan.slides) ? plan.slides : [];
+  for (let slideIdx = 0; slideIdx < slides.length; slideIdx += 1) {
+    const slide = slides[slideIdx];
+    if (!slide || !Array.isArray(slide.blocks)) continue;
+    for (let blockIdx = 0; blockIdx < slide.blocks.length; blockIdx += 1) {
+      const block = slide.blocks[blockIdx];
+      if (!block || block.type !== 'visual' || typeof block.svg !== 'string') continue;
+      const svg = block.svg;
+      let mediaIndex;
+      if (cache.has(svg)) {
+        mediaIndex = cache.get(svg);
+        if (mediaIndex === null) continue;
+      } else {
+        if (attempts >= MAX_PPTX_IMAGES) {
+          cache.set(svg, null);
+          continue;
+        }
+        attempts += 1;
+        let result = null;
+        try {
+          result = render(svg, { deadline, disabled });
+        } catch {
+          result = null;
+        }
+        if (
+          !result ||
+          result.ok !== true ||
+          !Buffer.isBuffer(result.png) ||
+          result.png.length > MAX_IMAGE_BYTES
+        ) {
+          cache.set(svg, null);
+          continue;
+        }
+        const parsed = parsePngSize(result.png);
+        if (!parsed.ok || parsed.width <= 0 || parsed.height <= 0) {
+          cache.set(svg, null);
+          continue;
+        }
+        if (mediaBytes + result.png.length > MAX_MEDIA_BYTES) {
+          cache.set(svg, null);
+          continue;
+        }
+        media.push({
+          png: result.png,
+          widthPx: parsed.width,
+          heightPx: parsed.height,
+          renderer: result.renderer,
+        });
+        mediaIndex = media.length;
+        mediaBytes += result.png.length;
+        cache.set(svg, mediaIndex);
+      }
+      const meta = media[mediaIndex - 1];
+      let slideImages = images.get(slideIdx);
+      if (!slideImages) {
+        slideImages = new Map();
+        images.set(slideIdx, slideImages);
+      }
+      slideImages.set(blockIdx, {
+        mediaIndex,
+        widthPx: meta.widthPx,
+        heightPx: meta.heightPx,
+        label: block.label,
+      });
+    }
+  }
+  return { media, images };
+}
+
+function buildPackageParts(plan, prepared) {
   const pres = buildPresentationParts(plan);
+  const media = prepared && Array.isArray(prepared.media) ? prepared.media : [];
+  const imagesBySlide =
+    prepared && prepared.images instanceof Map ? prepared.images : new Map();
+  const hasImages = media.length > 0;
   const parts = [];
   const add = (name, content) => parts.push([name, content]);
-  add('[Content_Types].xml', buildContentTypes(pres.slideCount, pres.hasNotes, pres.notesIndexes));
+  add(
+    '[Content_Types].xml',
+    buildContentTypes(pres.slideCount, pres.hasNotes, pres.notesIndexes, hasImages)
+  );
   add('_rels/.rels', buildPackageRelsXml());
   add('docProps/core.xml', buildCoreXml());
   add('docProps/app.xml', buildAppXml(pres.slideCount));
@@ -2171,8 +2336,16 @@ function buildPackageParts(plan) {
   const notesSet = new Set(pres.notesIndexes);
   for (let i = 1; i <= pres.slideCount; i += 1) {
     const slide = plan.slides[i - 1];
-    add(`ppt/slides/slide${i}.xml`, buildSlideXml(slide));
-    add(`ppt/slides/_rels/slide${i}.xml.rels`, buildSlideRels(i, notesSet.has(i)));
+    const slideImages = imagesBySlide.get(i - 1);
+    const mediaIndexes = [];
+    if (slideImages instanceof Map) {
+      for (const info of slideImages.values()) {
+        if (!mediaIndexes.includes(info.mediaIndex)) mediaIndexes.push(info.mediaIndex);
+      }
+    }
+    const rels = buildSlideRels(i, notesSet.has(i), mediaIndexes);
+    add(`ppt/slides/slide${i}.xml`, buildSlideXml(slide, slideImages, rels.rIdByMedia));
+    add(`ppt/slides/_rels/slide${i}.xml.rels`, rels.xml);
   }
   if (pres.hasNotes) {
     add('ppt/notesMasters/notesMaster1.xml', buildNotesMasterXml());
@@ -2183,17 +2356,31 @@ function buildPackageParts(plan) {
       add(`ppt/notesSlides/_rels/notesSlide${i}.xml.rels`, buildNotesSlideRels(i));
     }
   }
+  for (let k = 1; k <= media.length; k += 1) {
+    add(`ppt/media/image${k}.png`, media[k - 1].png);
+  }
   return parts;
 }
 
-function buildPptx(plan) {
+function buildPptx(plan, options = {}) {
   const check = validatePlan(plan);
   if (!check.ok) throw new PptxError('INVALID_PLAN', check.reason);
-  const parts = buildPackageParts(plan);
-  let totalXmlBytes = 0;
-  for (const [, content] of parts) totalXmlBytes += Buffer.byteLength(content, 'utf8');
-  if (totalXmlBytes > MAX_PPTX_BYTES) throw new PptxError('BUILD_FAILED', 'too_large');
-  const entries = parts.map(([name, content]) => [name, Buffer.from(content, 'utf8')]);
+  const opts = options && typeof options === 'object' ? options : {};
+  const renderSvg =
+    typeof opts.renderSvg === 'function' ? opts.renderSvg : renderSvgToPng;
+  const deadline = Date.now() + TOTAL_RENDER_BUDGET_MS;
+  const disabled = new Set();
+  const prepared = prepareImages(plan, renderSvg, { deadline, disabled });
+  const parts = buildPackageParts(plan, prepared);
+  let totalBytes = 0;
+  for (const [, content] of parts) {
+    totalBytes += Buffer.isBuffer(content) ? content.length : Buffer.byteLength(content, 'utf8');
+  }
+  if (totalBytes > MAX_PPTX_BYTES) throw new PptxError('BUILD_FAILED', 'too_large');
+  const entries = parts.map(([name, content]) => [
+    name,
+    Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8'),
+  ]);
   const buffer = buildZip(entries);
   if (buffer.length > MAX_PPTX_BYTES) throw new PptxError('BUILD_FAILED', 'too_large');
   const validation = validatePptx(buffer);
@@ -2810,6 +2997,7 @@ module.exports = {
   deckHtmlToPlan,
   validatePlan,
   planPreservesDraft,
+  prepareImages,
   buildPptx,
   validatePptx,
   writePptxAtomic,
