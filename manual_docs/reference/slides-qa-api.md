@@ -72,6 +72,8 @@
 - Итоговый `.pptx` всегда пересобирается сервером из принятого плана (`buildPptx` → `validatePptx` → `writePptxAtomic`), даже если ИИ записал свой файл. При отказе плана ИИ в лог пишется `export fallback deck=<id> reason=<safe-code>`, ответ остаётся `200` с `fallback: true`.
 - Параллельность и занятость: экспорт и вопрос/правка по **другой** колоде идут параллельно. Во время экспорта той же колоды `POST /api/sessions/<session_id>/questions` и `POST /api/sessions/<session_id>/undo-slide` получают `409 SESSION_BUSY`, а `GET /api/sessions/<session_id>/state` отдаёт `session.busy: true`. После остановки зависшего ИИ сервер до `SLIDES_EXPORT_ACTIVE_RELEASE_WAIT_MS` (по умолчанию и максимум `2000` мс) ждёт снятия сессии из active-map; если ожидание истекло, следующий запрос к этой же колоде может **кратковременно** получить `409 SESSION_BUSY`.
 
+Маршруты `POST`/`GET /pptx` и коды ошибок экспорта прежние. При сборке `.pptx` сервер может встраивать `PNG`-изображения для SVG-блоков `visual.svg`, если в системе доступен рендерер; формат ответа это не меняет. Без рендерера экспорт не падает: SVG-блоки остаются текстовыми подписями `label`, ответ по-прежнему `200` с `ok: true`.
+
 `GET /api/sessions/<session_id>/pptx` отдаёт готовый файл `.slides/<session_id>.pptx`.
 
 - Проверяется `Host` и валидный `session_id`; поддерживаются только `POST` и `GET`, прочие методы → `405 METHOD_NOT_ALLOWED`.

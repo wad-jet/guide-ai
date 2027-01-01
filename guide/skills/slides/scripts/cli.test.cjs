@@ -1522,6 +1522,8 @@ test('static: slide-pptx agent, guide and skill export contract', () => {
     '{{OPENCODE_DIR}}',
     'notes',
     'visual',
+    'svg',
+    'не удаляй',
     'SVG',
     'не трогает другие файлы',
     'не запускает команды',
@@ -1545,6 +1547,7 @@ test('static: slide-pptx agent, guide and skill export contract', () => {
     'fallback',
     'не меняет файл колоды',
     '.html',
+    'рендерер',
   ]) {
     assert.ok(guideBody.includes(token), `guide.md should include ${token}`);
   }
@@ -1576,11 +1579,19 @@ test('static: slide-pptx agent, guide and skill export contract', () => {
     'slide-pptx',
     'SVG',
     '.pptx',
+    'sips',
+    'rsvg-convert',
+    'visual.svg',
     'не удаляет слайды',
     'только скриптом',
   ]) {
     assert.ok(skillBody.includes(token), `SKILL.md should include ${token}`);
   }
+  assert.equal(
+    skillBody.includes('Правило `SVG → visual`: при экспорте inline SVG не переносится'),
+    false,
+    'SKILL.md must not contain the old SVG → visual rule wording',
+  );
 
   for (const rel of [
     'guide/skills/slides/scripts/guide-models.cjs',
@@ -1610,6 +1621,7 @@ test('static: pptx export docs contract', () => {
     'slide-pptx',
     'SVG',
     'visual',
+    'рендерер',
     'заметк',
     'notes',
     'изображен',
@@ -1637,6 +1649,7 @@ test('static: pptx export docs contract', () => {
     'POST /api/sessions/<session_id>/pptx',
     'GET /api/sessions/<session_id>/pptx',
     'fallback',
+    'PNG',
     'Content-Disposition',
     'attachment; filename="<session_id>.pptx"',
     'application/vnd.openxmlformats-officedocument.presentationml.presentation',
