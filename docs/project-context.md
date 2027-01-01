@@ -57,6 +57,10 @@ Guide — локальный инструмент для наглядных об
   `node:fs`, `node:child_process`, `node:test`), ноль npm-зависимостей;
   Bash 3.2 (macOS); HTML/CSS/vanilla JS в `template.html` и серверном рендере
   главной страницы.
+- **Опциональные системные рендереры (для SVG-картинок в `.pptx`):** npm-зависимостей
+  по-прежнему нет, но экспорт может использовать установленные в ОС утилиты —
+  `sips` (macOS), `rsvg-convert`/Chrome/Chromium/Edge (Linux), Chrome/Edge
+  (Windows); при отсутствии/сбое — деградация до текстовой подписи `visual.label`.
 - **Внешние инструменты:** OpenCode CLI/API (`opencode run`,
   `opencode api get /api/project`,
   `opencode api get /api/session?parentID=null&limit=200`) — проекты,
@@ -117,9 +121,18 @@ Guide — локальный инструмент для наглядных об
   `/api/sessions/<session_id>/state|questions|tasks/<id>/cancel|undo-slide|slides|pptx`,
   SSE и watcher колод.
 - `guide/skills/slides/scripts/pptx.cjs` — экспорт колоды в `.pptx`:
-  `deckHtmlToPlan`, `validatePlan`, `planPreservesDraft`, собственный
-  ZIP-writer/reader и OOXML-пакет, `buildPptx`, `validatePptx`,
-  `writePptxAtomic` (без внешних зависимостей).
+  `deckHtmlToPlan` (в т. ч. необязательное поле `visual.svg`),
+  `validatePlan`, `planPreservesDraft` (в т. ч. сохранность изображений
+  `images_changed`), `prepareImages` (дедупликация/лимиты рендера), собственный
+  ZIP-writer/reader и OOXML-пакет с media-частями `ppt/media/imageN.png` и
+  `<p:pic>`, `buildPptx(plan, options)`, `validatePptx` (в т. ч. проверки
+  PNG/связей изображений), `writePptxAtomic` (без внешних зависимостей).
+- `guide/skills/slides/scripts/svg-render.cjs` — растеризация inline SVG в
+  PNG через опциональные системные рендереры (`sips` → Chrome/Chromium/Edge
+  на macOS, `rsvg-convert` → Chrome-семейство на Linux, Chrome/Edge на
+  Windows): выбор кандидатов по ОС, целевой размер (2× viewBox, 640…2560),
+  общий бюджет рендера на сборку, валидация PNG, очистка temp-каталога;
+  при недоступности — `{ok:false}` и подпись вместо картинки.
 - `guide/skills/slides/scripts/export-pptx.cjs` — CLI
   `plan --deck --out` / `build --plan --out` / `check --file` (JSON в
   stdout, коды ошибок в stderr, атомарная запись).
@@ -128,7 +141,8 @@ Guide — локальный инструмент для наглядных об
   страницы, путь колоды `deckPath`.
 - `guide/skills/slides/scripts/qa.cjs` — сервис вопросов по слайдам:
   запуск и остановка `opencode run`, busy-lock, undo, guard-снимок колоды;
-  `validateDeckHtml` допускает безопасное подмножество inline SVG.
+  `validateDeckHtml` допускает безопасное подмножество inline SVG;
+  `validateSvgFragment` — та же проверка для одного SVG-фрагмента из плана.
 - `guide/skills/slides/scripts/migrate-decks.cjs` — разовая миграция
   старых колод: по записям прежнего `.slides/.server/sessions.json`
   переименовывает `<topic>.html` → `<session_id>.html`; идемпотентен,
@@ -225,11 +239,13 @@ Guide — локальный инструмент для наглядных об
 - Unit/интеграция: `node --test` в `guide/skills/slides` (`server.test.cjs`,
   `sessions.test.cjs`, `migrate-decks.test.cjs`, `qa.test.cjs`, `cli.test.cjs`,
   `install.test.cjs`, `guide-models.test.cjs`, `guide-test-agents.test.cjs`,
-  `validate-deck.test.cjs`, `pptx.test.cjs`, `export-pptx.test.cjs`),
+  `validate-deck.test.cjs`, `pptx.test.cjs`, `export-pptx.test.cjs`,
+  `svg-render.test.cjs`),
   fake-opencode CLI (включая экспортные режимы в `server.test.cjs`),
   временные каталоги, `--port 0`, управляемые задержки через control-файлы;
   статические контракты `cli.test.cjs` покрывают `slide-pptx`, `SKILL.md` и
-  `manual_docs/`.
+  `manual_docs/`; `qa.test.cjs`/`pptx.test.cjs` дополнительно покрывают
+  `validateSvgFragment`, `visual.svg` и сохранность изображений.
 - E2E: ручная проверка в браузере на локальном сервере с реальными сессиями
   OpenCode — `[Manual]`.
 - Среды: локальная машина; БД и fixtures отсутствуют.
@@ -261,13 +277,20 @@ Guide — локальный инструмент для наглядных об
   `xmlns`, `class`, `style`, события `on*`, `javascript:`/`data:`/внешние URL,
   произвольные `url(...)` (только `url(#id)`), дублирующиеся `id`.
 - Экспорт в PowerPoint: план ИИ недоверенный — принимается только после
-  `validatePlan` и `planPreservesDraft`; итоговый `.pptx` всегда
+  `validatePlan` и `planPreservesDraft` (в т. ч. точное сохранение
+  мультимножества `visual.svg`); итоговый `.pptx` всегда
   пересобирается сервером и валидируется (`validatePptx`); OOXML без
   ссылок/изображений/OLE/макросов, текст экранируется, управляющие символы
   удаляются; скачивание — с валидированным id,
   `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`,
   `Cache-Control: no-store`; промпт и вывод OpenCode CLI не логируются,
   логируется только безопасный код причины fallback.
+- Рендер SVG в картинку: SVG из плана повторно проходит `validateSvgFragment`;
+  запуск рендереров — только `spawnSync` с массивом аргументов и `shell: false`,
+  содержимое SVG — только через temp-файл (`mkdtempSync`, очистка в `finally`);
+  лимиты: ≤100 рендеров на сборку, PNG ≤5 МБ, media ≤12 МБ, 10 с на попытку,
+  60 с бюджет на сборку; при превышении/сбое — деградация до текстовой подписи,
+  а не падение; сырой вывод рендереров не логируется.
 - Локальный `.opencode/opencode.json` не отслеживается git (`.gitignore`);
   `/guide-models` пишет модели только в локальную копию; скрипты моделей
   валидируют вход, пишут атомарно и не логируют содержимое конфига.

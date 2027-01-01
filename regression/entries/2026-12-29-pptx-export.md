@@ -9,10 +9,14 @@
   - slides-export-cli: MEDIUM
   - slides-export-api: MEDIUM
   - slides-export-ui: MEDIUM
+  - slides-svg-render: MEDIUM
   - guide-pptx-docs: LOW
 - scenarios:
   - `guide/skills/slides/scripts/pptx.test.cjs:1` — план/валидация/planPreservesDraft/ZIP/OOXML/validatePptx/writePptxAtomic
     run: cd guide/skills/slides && node --test scripts/pptx.test.cjs
+    workdir: .
+  - `guide/skills/slides/scripts/svg-render.test.cjs:1` — computeTargetSize/resolveRenderers/renderSvgToPng, бюджет и очистка temp
+    run: cd guide/skills/slides && node --test scripts/svg-render.test.cjs
     workdir: .
   - `guide/skills/slides/scripts/export-pptx.test.cjs:1` — CLI plan/build/check, коды, атомарность
     run: cd guide/skills/slides && node --test scripts/export-pptx.test.cjs
@@ -23,4 +27,4 @@
   - `guide/skills/slides/scripts/cli.test.cjs:1` — статические контракты slide-pptx/Guide/SKILL/доков
     run: cd guide/skills/slides && node --test scripts/cli.test.cjs
     workdir: .
-  - [Manual] В реальном OpenCode: кнопка «Экспорт в PowerPoint» на `/d/<session_id>` → субагент `slide-pptx` (если установлен) → скачивание валидного `.pptx`; открыть в Keynote/PowerPoint/Quick Look без предупреждения о восстановлении; проверить текст, списки, числа, `note`, `notes`; повторный экспорт после правки колоды скачивает новый текст; сбой ИИ → статус «ИИ-переработка недоступна — собрано из чернового плана»; визуальная проверка 1280×720 и 1440×900 при открытой/закрытой панели чата и наличии `.group-nav` (кнопка, «Чат», статус, `.qa-close` не перекрывают друг друга и `.stage`).
+  - [Manual] В реальном OpenCode: кнопка «Экспорт в PowerPoint» на `/d/<session_id>` → субагент `slide-pptx` (если установлен) → скачивание валидного `.pptx`; открыть в Keynote/PowerPoint/Quick Look без предупреждения о восстановлении; проверить текст, списки, числа, `note`, `notes`; повторный экспорт после правки колоды скачивает новый текст; сбой ИИ → статус «ИИ-переработка недоступна — собрано из чернового плана»; визуальная проверка 1280×720 и 1440×900 при открытой/закрытой панели чата и наличии `.group-nav` (кнопка, «Чат», статус, `.qa-close` не перекрывают друг друга и `.stage`). Для фичи SVG-картинок: экспортировать демо-колоду с SVG-пейзажем и SVG-графиком, убедиться, что `ppt/media/*.png` присутствуют в ZIP, картинки видны на слайдах, текст редактируется, файл открывается без восстановления; при отсутствии рендера сборка даёт подписи и `ok: true` (юнит-тест с инъекцией `renderSvg`).
