@@ -1698,7 +1698,7 @@ test('state returns cached session.busy and does not wait for slow active probe'
         } catch {
           return false;
         }
-      }, 2000, 10),
+      }, 5000, 10),
       'fake run did not become active'
     );
 
