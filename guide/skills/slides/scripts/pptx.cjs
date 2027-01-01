@@ -8,6 +8,7 @@ const {
   validateSvgFragment,
   decodeHtmlReferences,
 } = require('./qa.cjs');
+const { parsePngSize } = require('./svg-render.cjs');
 
 const MAX_PLAN_BYTES = 4 * 1024 * 1024;
 const MAX_SLIDES = 1000;
@@ -16,6 +17,7 @@ const MAX_ITEMS = 50;
 const MAX_STRING = 16000;
 const MAX_SVG_BYTES = 256 * 1024;
 const MAX_PPTX_BYTES = 20 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
 const NS_P = 'http://schemas.openxmlformats.org/presentationml/2006/main';
 const NS_A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
@@ -38,6 +40,7 @@ const REL_TYPES = {
   presProps: `${REL_BASE}presProps`,
   viewProps: `${REL_BASE}viewProps`,
   tableStyles: `${REL_BASE}tableStyles`,
+  image: `${REL_BASE}image`,
 };
 const ALLOWED_REL_TYPES = new Set(Object.values(REL_TYPES));
 
@@ -2406,6 +2409,29 @@ function validatePackage(parts) {
     }
   }
 
+  // Media parts: naming, contiguous numbering and PNG validation.
+  const mediaNames = [...parts.keys()].filter((n) => n.startsWith('ppt/media/'));
+  const mediaIdx = [];
+  for (const name of mediaNames) {
+    const match = /^ppt\/media\/image(\d+)\.png$/.exec(name);
+    if (!match) return { ok: false, reason: 'invalid_image' };
+    mediaIdx.push(Number(match[1]));
+  }
+  mediaIdx.sort((a, b) => a - b);
+  for (let i = 0; i < mediaIdx.length; i += 1) {
+    if (mediaIdx[i] !== i + 1) return { ok: false, reason: 'invalid_image' };
+  }
+  for (const name of mediaNames) {
+    const data = parts.get(name);
+    if (!data || data.length > MAX_IMAGE_BYTES) {
+      return { ok: false, reason: 'invalid_image' };
+    }
+    const png = parsePngSize(data);
+    if (!png.ok || png.width * png.height > 16000000) {
+      return { ok: false, reason: 'invalid_image' };
+    }
+  }
+
   const trees = new Map();
   for (const [name, data] of parts) {
     if (!name.endsWith('.xml') && !name.endsWith('.rels')) continue;
@@ -2442,9 +2468,21 @@ function validatePackage(parts) {
       if (!ALLOWED_REL_TYPES.has(rel.type)) {
         return { ok: false, reason: 'invalid_rel_type' };
       }
+      if (
+        rel.type === REL_TYPES.image &&
+        !/^ppt\/slides\/_rels\/slide\d+\.xml\.rels$/.test(name)
+      ) {
+        return { ok: false, reason: 'invalid_rel' };
+      }
       const resolved = resolveRelTarget(info.baseDir, rel.target);
       if (!resolved) return { ok: false, reason: 'invalid_rel' };
-      if (!parts.has(resolved)) return { ok: false, reason: 'missing_part' };
+      if (rel.type === REL_TYPES.image) {
+        if (!resolved.startsWith('ppt/media/') || !parts.has(resolved)) {
+          return { ok: false, reason: 'invalid_rel' };
+        }
+      } else if (!parts.has(resolved)) {
+        return { ok: false, reason: 'missing_part' };
+      }
       rel.resolved = resolved;
     }
     relsBySource.set(info.source, rels);
@@ -2582,6 +2620,37 @@ function validatePackage(parts) {
     }
   }
 
+  // Image relationships must be used by p:pic, and p:pic must reference
+  // an existing image relationship of the same slide.
+  const referencedMedia = new Set();
+  for (let i = 1; i <= slideCount; i += 1) {
+    const tree = trees.get(`ppt/slides/slide${i}.xml`);
+    const rels = relsBySource.get(`ppt/slides/slide${i}.xml`);
+    const imageRels = rels.filter((r) => r.type === REL_TYPES.image);
+    for (const rel of imageRels) referencedMedia.add(rel.resolved);
+    const usedRelIds = new Set();
+    for (const pic of xmlFindElements(tree, 'p:pic')) {
+      const blipFill = childElements(pic, 'p:blipFill')[0];
+      const blip = blipFill ? childElements(blipFill, 'a:blip')[0] : null;
+      const relId = blip ? blip.attrs['r:embed'] : undefined;
+      if (typeof relId !== 'string' || relId === '') {
+        return { ok: false, reason: 'invalid_image' };
+      }
+      const rel = rels.find((r) => r.id === relId);
+      if (!rel) return { ok: false, reason: 'invalid_rel' };
+      if (rel.type !== REL_TYPES.image) {
+        return { ok: false, reason: 'invalid_image' };
+      }
+      usedRelIds.add(relId);
+    }
+    for (const rel of imageRels) {
+      if (!usedRelIds.has(rel.id)) return { ok: false, reason: 'invalid_rel' };
+    }
+  }
+  for (const name of mediaNames) {
+    if (!referencedMedia.has(name)) return { ok: false, reason: 'invalid_rel' };
+  }
+
   if (hasNotes) {
     const notesMasterTree = trees.get('ppt/notesMasters/notesMaster1.xml');
     if (!notesMasterTree || notesMasterTree.name !== 'p:notesMaster') {
@@ -2665,6 +2734,9 @@ function validatePackage(parts) {
     defaults.get('xml') !== 'application/xml'
   ) {
     return { ok: false, reason: 'missing_override' };
+  }
+  if (mediaNames.length > 0 && defaults.get('png') !== 'image/png') {
+    return { ok: false, reason: 'invalid_image' };
   }
   const expectedCt = new Map([
     ['/ppt/presentation.xml', CONTENT_TYPES.presentation],

@@ -1249,6 +1249,236 @@ test('buildPptx: oversized xml throws BUILD_FAILED before zip', () => {
   );
 });
 
+const IMAGE_REL_TYPE =
+  'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image';
+const PIC_XML =
+  '<p:pic><p:nvPicPr><p:cNvPr id="9" name="Picture 9" descr="Рисунок"/>' +
+  '<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>' +
+  '<p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>' +
+  '<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></a:xfrm>' +
+  '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>';
+
+function makeFakePng(width, height) {
+  const buf = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write('IHDR', 12, 'ascii');
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
+}
+
+function validMediaParts() {
+  const parts = validParts(minimalPlan());
+  const ct = replaceOnce(
+    xmlText(parts, '[Content_Types].xml'),
+    '<Default Extension="xml" ContentType="application/xml"/>',
+    '<Default Extension="xml" ContentType="application/xml"/>' +
+      '<Default Extension="png" ContentType="image/png"/>'
+  );
+  let next = withPart(parts, '[Content_Types].xml', ct);
+  const rels = replaceOnce(
+    xmlText(next, 'ppt/slides/_rels/slide1.xml.rels'),
+    '</Relationships>',
+    `<Relationship Id="rId2" Type="${IMAGE_REL_TYPE}" Target="../media/image1.png"/>` +
+      '</Relationships>'
+  );
+  next = withPart(next, 'ppt/slides/_rels/slide1.xml.rels', rels);
+  const slide = replaceOnce(
+    xmlText(next, 'ppt/slides/slide1.xml'),
+    '</p:spTree>',
+    `${PIC_XML}</p:spTree>`
+  );
+  next = withPart(next, 'ppt/slides/slide1.xml', slide);
+  next.set('ppt/media/image1.png', makeFakePng(800, 600));
+  return next;
+}
+
+test('validatePptx: accepts hand-built package with media', () => {
+  const parts = validMediaParts();
+  assert.deepEqual(validatePptx(makeZip(parts)), { ok: true });
+});
+
+test('validatePptx: rejects invalid png signature/IHDR/dims/oversize', () => {
+  const base = validMediaParts();
+  const cases = [];
+
+  const badSignature = makeFakePng(800, 600);
+  badSignature[0] = 0x00;
+  cases.push(badSignature);
+
+  const badIhdrLength = makeFakePng(800, 600);
+  badIhdrLength.writeUInt32BE(12, 8);
+  cases.push(badIhdrLength);
+
+  const badIhdrType = makeFakePng(800, 600);
+  badIhdrType.write('IHDX', 12, 'ascii');
+  cases.push(badIhdrType);
+
+  cases.push(makeFakePng(0, 600));
+  cases.push(makeFakePng(800, 0));
+  cases.push(makeFakePng(4097, 600));
+  cases.push(makeFakePng(800, 4097));
+  cases.push(makeFakePng(5000, 4000));
+  cases.push(makeFakePng(4000, 4001));
+  cases.push(
+    Buffer.concat([makeFakePng(800, 600), Buffer.alloc(5 * 1024 * 1024)])
+  );
+
+  for (const png of cases) {
+    const parts = new Map(base);
+    parts.set('ppt/media/image1.png', png);
+    const res = validatePptx(makeZip(parts));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_image');
+  }
+});
+
+test('validatePptx: rejects media violations', () => {
+  const base = validMediaParts();
+
+  // Media present without <Default Extension="png" ContentType="image/png"/>.
+  {
+    const ct = replaceOnce(
+      xmlText(base, '[Content_Types].xml'),
+      '<Default Extension="png" ContentType="image/png"/>',
+      ''
+    );
+    const res = validatePptx(makeZip(withPart(base, '[Content_Types].xml', ct)));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_image');
+  }
+
+  // Alien file in ppt/media/.
+  {
+    const parts = new Map(base);
+    parts.set('ppt/media/other.txt', Buffer.from('x'));
+    const res = validatePptx(makeZip(parts));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_image');
+  }
+
+  // Numbering gap: image2 without image1.
+  {
+    let parts = new Map(base);
+    parts.delete('ppt/media/image1.png');
+    parts.set('ppt/media/image2.png', makeFakePng(800, 600));
+    const rels = replaceOnce(
+      xmlText(parts, 'ppt/slides/_rels/slide1.xml.rels'),
+      '../media/image1.png',
+      '../media/image2.png'
+    );
+    parts = withPart(parts, 'ppt/slides/_rels/slide1.xml.rels', rels);
+    const res = validatePptx(makeZip(parts));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_image');
+  }
+
+  // Orphan media: valid media part that no slide references.
+  {
+    const parts = validParts(minimalPlan());
+    const ct = replaceOnce(
+      xmlText(parts, '[Content_Types].xml'),
+      '<Default Extension="xml" ContentType="application/xml"/>',
+      '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Default Extension="png" ContentType="image/png"/>'
+    );
+    const next = withPart(parts, '[Content_Types].xml', ct);
+    next.set('ppt/media/image1.png', makeFakePng(800, 600));
+    const res = validatePptx(makeZip(next));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_rel');
+  }
+
+  // Image relationship target resolving to a missing media part.
+  {
+    const rels = replaceOnce(
+      xmlText(base, 'ppt/slides/_rels/slide1.xml.rels'),
+      '../media/image1.png',
+      '../media/image2.png'
+    );
+    const res = validatePptx(
+      makeZip(withPart(base, 'ppt/slides/_rels/slide1.xml.rels', rels))
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_rel');
+  }
+
+  // Image relationship in presentation rels instead of slide rels.
+  {
+    const presRels = replaceOnce(
+      xmlText(base, 'ppt/_rels/presentation.xml.rels'),
+      '</Relationships>',
+      `<Relationship Id="rId99" Type="${IMAGE_REL_TYPE}" Target="media/image1.png"/>` +
+        '</Relationships>'
+    );
+    const res = validatePptx(
+      makeZip(withPart(base, 'ppt/_rels/presentation.xml.rels', presRels))
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_rel');
+  }
+});
+
+test('validatePptx: rejects pic/rel mismatches', () => {
+  const base = validMediaParts();
+  const slide1 = xmlText(base, 'ppt/slides/slide1.xml');
+  const withSlide = (xml) => withPart(base, 'ppt/slides/slide1.xml', xml);
+
+  // p:pic without a:blip/@r:embed.
+  {
+    const xml = replaceOnce(slide1, '<a:blip r:embed="rId2"/>', '<a:blip/>');
+    const res = validatePptx(makeZip(withSlide(xml)));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_image');
+  }
+
+  // p:pic without p:blipFill.
+  {
+    const xml = replaceOnce(
+      slide1,
+      '<p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>',
+      ''
+    );
+    const res = validatePptx(makeZip(withSlide(xml)));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_image');
+  }
+
+  // r:embed to a non-existent rId.
+  {
+    const xml = replaceOnce(slide1, 'r:embed="rId2"', 'r:embed="rId99"');
+    const res = validatePptx(makeZip(withSlide(xml)));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_rel');
+  }
+
+  // r:embed to the slideLayout relationship.
+  {
+    const xml = replaceOnce(slide1, 'r:embed="rId2"', 'r:embed="rId1"');
+    const res = validatePptx(makeZip(withSlide(xml)));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_image');
+  }
+
+  // Image relationship not used by any p:pic.
+  {
+    const xml = replaceOnce(slide1, PIC_XML, '');
+    const res = validatePptx(makeZip(withSlide(xml)));
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid_rel');
+  }
+});
+
+test('validatePptx: package without media still passes', () => {
+  const plan = minimalPlan();
+  const buf = buildPptx(plan);
+  assert.deepEqual(validatePptx(buf), { ok: true });
+  const parts = validParts(plan);
+  assert.equal([...parts.keys()].some((n) => n.startsWith('ppt/media/')), false);
+  assert.deepEqual(validatePptx(makeZip(parts)), { ok: true });
+});
+
 test('validatePptx: rejects empty, non-zip, truncated and oversized buffers', () => {
   const valid = buildPptx(minimalPlan());
   for (const bad of [Buffer.alloc(0), Buffer.from('not a zip'), valid.subarray(0, valid.length - 12)]) {
