@@ -610,3 +610,103 @@ test('update script is bash 3.2 compatible', () => {
     assert.equal(pattern.test(text), false, `guide-update.sh uses Bash 4-only ${label}`);
   }
 });
+
+test('install copies guide-version file with version content', () => {
+  const tmp = makeTmp();
+  const res = runInstall([], {
+    cwd: tmp,
+    env: makeEnv({ HOME: path.join(tmp, 'home'), XDG_CONFIG_HOME: path.join(tmp, 'xdg') }),
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  const target = path.join(tmp, '.opencode');
+  const versionFile = path.join(target, 'guide-version');
+  assert.ok(fs.existsSync(versionFile), 'guide-version file must exist in target');
+  assert.equal(fs.readFileSync(versionFile, 'utf8'), '1.0.0\n');
+});
+
+test('install stdout contains Installed Guide 1.0.0', () => {
+  const tmp = makeTmp();
+  const res = runInstall([], {
+    cwd: tmp,
+    env: makeEnv({ HOME: path.join(tmp, 'home'), XDG_CONFIG_HOME: path.join(tmp, 'xdg') }),
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  assert.ok(
+    res.stdout.includes('Installed Guide 1.0.0'),
+    `stdout should contain "Installed Guide 1.0.0": ${res.stdout}`,
+  );
+});
+
+function makeNonGitRepo() {
+  const repo = makeTmp();
+  fs.cpSync(path.join(ROOT, 'guide'), path.join(repo, 'guide'), { recursive: true });
+  for (const script of ['guide-install.sh', 'guide-update.sh']) {
+    const dst = path.join(repo, script);
+    fs.copyFileSync(path.join(ROOT, script), dst);
+    fs.chmodSync(dst, 0o755);
+  }
+  return repo;
+}
+
+test('update --no-pull with no installed version prints unknown', () => {
+  const repo = makeNonGitRepo();
+  const caller = makeTmp();
+  const env = makeEnv({
+    HOME: path.join(caller, 'home'),
+    XDG_CONFIG_HOME: path.join(caller, 'xdg'),
+  });
+  const res = runUpdate(['--no-pull'], {
+    script: path.join(repo, 'guide-update.sh'),
+    cwd: caller,
+    env,
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  assert.ok(
+    res.stdout.includes('Guide: installed version unknown → 1.0.0'),
+    `stdout should contain version unknown message: ${res.stdout}`,
+  );
+});
+
+test('update --no-pull with older installed version prints upgrade', () => {
+  const repo = makeNonGitRepo();
+  const caller = makeTmp();
+  const target = path.join(caller, '.opencode');
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, 'guide-version'), '0.9.0\n');
+  const env = makeEnv({
+    HOME: path.join(caller, 'home'),
+    XDG_CONFIG_HOME: path.join(caller, 'xdg'),
+  });
+  const res = runUpdate(['--no-pull'], {
+    script: path.join(repo, 'guide-update.sh'),
+    cwd: caller,
+    env,
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  assert.ok(
+    res.stdout.includes('Guide: installed 0.9.0 → 1.0.0'),
+    `stdout should contain upgrade message: ${res.stdout}`,
+  );
+});
+
+test('update --no-pull with same installed version prints up to date', () => {
+  const repo = makeNonGitRepo();
+  const caller = makeTmp();
+  const target = path.join(caller, '.opencode');
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, 'guide-version'), '1.0.0\n');
+  const env = makeEnv({
+    HOME: path.join(caller, 'home'),
+    XDG_CONFIG_HOME: path.join(caller, 'xdg'),
+  });
+  const res = runUpdate(['--no-pull'], {
+    script: path.join(repo, 'guide-update.sh'),
+    cwd: caller,
+    env,
+  });
+  assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+  assert.ok(
+    res.stdout.includes('Guide: 1.0.0 (up to date)'),
+    `stdout should contain up to date message: ${res.stdout}`,
+  );
+});
