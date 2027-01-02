@@ -59,6 +59,53 @@ if [ "$NO_PULL" -eq 0 ]; then
   fi
 fi
 
+repo_version="unknown"
+if [ -r "$REPO_DIR/guide/VERSION" ]; then
+  rv="$(cat "$REPO_DIR/guide/VERSION" 2>/dev/null)" || true
+  rv="$(printf '%s' "$rv" | tr -d '\n')"
+  if [ -n "$rv" ]; then
+    repo_version="$rv"
+  fi
+fi
+
+if [ "$GLOBAL" -eq 1 ]; then
+  if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    case "$XDG_CONFIG_HOME" in
+      /*)
+        installed_file="$XDG_CONFIG_HOME/opencode/guide-version"
+        ;;
+      *)
+        echo "guide-update.sh: XDG_CONFIG_HOME must be an absolute path (got: $XDG_CONFIG_HOME)" >&2
+        exit 1
+        ;;
+    esac
+  elif [ -n "${HOME:-}" ]; then
+    installed_file="$HOME/.config/opencode/guide-version"
+  else
+    echo "guide-update.sh: HOME is not set and XDG_CONFIG_HOME is not set; cannot resolve global install directory" >&2
+    exit 1
+  fi
+else
+  installed_file="$PWD/.opencode/guide-version"
+fi
+
+installed_version="unknown"
+if [ -r "$installed_file" ]; then
+  iv="$(cat "$installed_file" 2>/dev/null)" || true
+  iv="$(printf '%s' "$iv" | tr -d '\n')"
+  if [ -n "$iv" ]; then
+    installed_version="$iv"
+  fi
+fi
+
+if [ "$installed_version" = "unknown" ]; then
+  echo "Guide: installed version unknown → $repo_version"
+elif [ "$installed_version" = "$repo_version" ]; then
+  echo "Guide: $repo_version (up to date)"
+else
+  echo "Guide: installed $installed_version → $repo_version"
+fi
+
 if [ "$GLOBAL" -eq 1 ]; then
   exec "$REPO_DIR/guide-install.sh" --global
 fi

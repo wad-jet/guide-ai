@@ -148,7 +148,7 @@ test('local install copies agents, commands, skill, example; excludes test files
   assert.equal(res.stderr, '');
   const target = path.join(tmp, '.opencode');
   assert.ok(res.stdout.includes(target), `stdout should print target: ${res.stdout}`);
-  assert.match(res.stdout, /Installed \d+ file\(s\) into /);
+  assert.match(res.stdout, /Installed Guide \S+ \(\d+ file\(s\) into /);
 
   for (const rel of [
     'agents/guide.md',

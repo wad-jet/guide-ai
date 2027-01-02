@@ -135,10 +135,21 @@ done < <(find "$SOURCE_DIR/skills/slides" -type f ! -name '*.test.cjs')
 
 copy_file "$SOURCE_DIR/opencode.example.json" "$target/opencode.example.json"
 
+copy_file "$SOURCE_DIR/VERSION" "$target/guide-version"
+
 if ! chmod +x "$target/skills/slides/scripts/start.sh" "$target/skills/slides/scripts/stop.sh"; then
   echo "guide-install.sh: failed to mark start.sh/stop.sh executable" >&2
   exit 1
 fi
 
-echo "Installed $count file(s) into $target"
+version="unknown"
+if [ -r "$SOURCE_DIR/VERSION" ]; then
+  v="$(cat "$SOURCE_DIR/VERSION" 2>/dev/null)" || true
+  v="$(printf '%s' "$v" | tr -d '\n')"
+  if [ -n "$v" ]; then
+    version="$v"
+  fi
+fi
+
+echo "Installed Guide $version ($count file(s) into $target)"
 echo "Run 'opencode reload' or restart OpenCode."
