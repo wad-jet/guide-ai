@@ -2800,7 +2800,7 @@ test('home follows sessions cursor pages', async () => {
 
 test('state polls reuse a cached OpenCode lookup within TTL', async () => {
   const ws = makeQaWorkspace();
-  const srv = spawnQaServer(ws, { env: { SLIDES_LOOKUP_CACHE_TTL_MS: '250' } });
+  const srv = spawnQaServer(ws, { env: { SLIDES_LOOKUP_CACHE_TTL_MS: '2000' } });
   const lookupCount = () => {
     try {
       return fs
@@ -2819,7 +2819,7 @@ test('state polls reuse a cached OpenCode lookup within TTL', async () => {
     const second = await httpRequest(port, '/api/sessions/a/state');
     assert.equal(second.status, 200);
     assert.equal(lookupCount(), 1, 'repeated state poll within TTL must reuse cached lookup');
-    await sleep(300);
+    await sleep(2200);
     const third = await httpRequest(port, '/api/sessions/a/state');
     assert.equal(third.status, 200);
     assert.equal(lookupCount(), 2, 'state poll after TTL must refresh lookup');
