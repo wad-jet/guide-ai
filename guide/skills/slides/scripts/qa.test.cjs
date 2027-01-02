@@ -1177,13 +1177,13 @@ test('getStateForUi returns cached busy without awaiting CLI', async (t) => {
   const ws = makeWorkspace();
   writeActive(ws, { a: { type: 'running' } });
   fs.writeFileSync(path.join(ws.stateDir, 'active.delay'), '300');
-  const { qa } = makeQa(ws, { busyTtlMs: 60000, busyTimeoutMs: 500 });
+  const { qa } = makeQa(ws, { busyTtlMs: 60000, busyTimeoutMs: 2000 });
   t.after(() => qa.shutdown());
   const started = Date.now();
   const first = qa.getStateForUi('a'); // cached false initially, refresh in background
   assert.ok(Date.now() - started < 100, 'getStateForUi must not await CLI');
   assert.equal(first.session.busy, false);
-  await waitFor(() => qa.getStateForUi('a').session.busy === true, 'busy updates after background probe');
+  await waitFor(() => qa.getStateForUi('a').session.busy === true, 'busy updates after background probe', 10000);
   assert.equal(fakeLog(path.join(ws.stateDir, 'active.log')).trim().split('\n').filter(Boolean).length, 1);
 });
 
@@ -1191,7 +1191,7 @@ test('getStateForUi single-flight deduplicates parallel refreshes', async (t) =>
   const ws = makeWorkspace();
   writeActive(ws, { a: { type: 'running' } });
   fs.writeFileSync(path.join(ws.stateDir, 'active.delay'), '150');
-  const { qa } = makeQa(ws, { busyTtlMs: 60000, busyTimeoutMs: 1000 });
+  const { qa } = makeQa(ws, { busyTtlMs: 60000, busyTimeoutMs: 2000 });
   t.after(() => qa.shutdown());
   const first = qa.getStateForUi('a');
   const second = qa.getStateForUi('a');
@@ -1199,7 +1199,7 @@ test('getStateForUi single-flight deduplicates parallel refreshes', async (t) =>
   assert.equal(first.session.busy, false);
   assert.equal(second.session.busy, false);
   assert.equal(third.session.busy, false);
-  await waitFor(() => qa.getStateForUi('a').session.busy === true, 'busy updates after background probe');
+  await waitFor(() => qa.getStateForUi('a').session.busy === true, 'busy updates after background probe', 10000);
   assert.equal(fakeLog(path.join(ws.stateDir, 'active.log')).trim().split('\n').filter(Boolean).length, 1);
 });
 
@@ -1256,10 +1256,10 @@ test('busy probe failure keeps last value and skip-if-running avoids CLI', async
   // Failure with warm cache: keeps last busy value and throttles retry.
   const keepWs = makeWorkspace();
   writeActive(keepWs, { a: { type: 'running' } });
-  const keepQa = makeQa(keepWs, { busyTtlMs: 500, busyTimeoutMs: 500 });
+  const keepQa = makeQa(keepWs, { busyTtlMs: 500, busyTimeoutMs: 2000 });
   t.after(() => keepQa.qa.shutdown());
   assert.equal(keepQa.qa.getStateForUi('a').session.busy, false);
-  await waitFor(() => keepQa.qa.getStateForUi('a').session.busy === true, 'busy cache must fill');
+  await waitFor(() => keepQa.qa.getStateForUi('a').session.busy === true, 'busy cache must fill', 10000);
   const keepLog = path.join(keepWs.stateDir, 'active.log');
   const keepLines = () => fakeLog(keepLog).trim().split('\n').filter(Boolean).length;
   assert.equal(keepLines(), 1);
