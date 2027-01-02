@@ -8,7 +8,7 @@ Guide ставится из этого репозитория:
 - локально в проект: `./guide-install.sh` (в `$PWD/.opencode`);
 - без git через curl-архив: скачайте `https://github.com/wad-jet/guide-ai/archive/refs/heads/main.tar.gz`, распакуйте; глобально — `./guide-install.sh --global` из `guide-ai-main`, локально — `/path/to/guide-ai-main/guide-install.sh` из корня проекта (в `$PWD/.opencode`).
 
-После установки выполните `opencode reload` (или перезапустите OpenCode), а затем запустите сервер слайдов: локально `bash .opencode/skills/slides/scripts/start.sh`, глобально `bash "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/slides/scripts/start.sh"`. Обновление — `./guide-update.sh --global` или `./guide-update.sh` (флаг `--no-pull` переустанавливает без `git pull`). Подробности: [README на русском](../README.ru.md) и [README in English](../README.md).
+После установки выполните `opencode reload` (или перезапустите OpenCode), а затем запустите сервер слайдов: локально `bash .opencode/skills/slides/scripts/start.sh`, глобально `bash "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/slides/scripts/start.sh"`. Обновление — `./guide-update.sh --global` или `./guide-update.sh` (флаг `--no-pull` переустанавливает без `git pull`). Скрипты сообщают версию: установка печатает `Installed Guide <version> (<count> file(s) into <target>)`, обновление — строку сравнения установленной и актуальной версий (`Guide: installed <installed> → <repo>`, `Guide: <repo> (up to date)` или `Guide: installed version unknown → <repo>`); версия репозитория хранится в `guide/VERSION`. Подробности: [README на русском](../README.ru.md) и [README in English](../README.md).
 
 ## Документация
 
