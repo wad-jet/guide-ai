@@ -141,6 +141,14 @@ cd /path/to/your/project
 - Устаревшие файлы предыдущих версий в целевом каталоге автоматически не удаляются; удалите их вручную, если нужна чистая установка.
 - `/guide-models`, запущенная из неустановленного дерева исходников `guide/`, возвращает `CONFIG_NOT_FOUND`; запускайте её из установленной копии (или укажите конфиг явно через CLI).
 
+### Версионирование
+
+Версия репозитория хранится в `guide/VERSION`. При установке `guide-install.sh` копирует её в `<opencode-dir>/guide-version` и печатает `Installed Guide <version> (<count> file(s) into <target>)`. `guide-update.sh` сравнивает установленную и актуальную версии и выводит одну из строк:
+
+- `Guide: installed version unknown → <repo>` — установленная версия не найдена;
+- `Guide: <repo> (up to date)` — версии совпадают;
+- `Guide: installed <installed> → <repo>` — версии различаются.
+
 ## Структура репозитория
 
 - `guide/` — публичный исходник Guide: `agents/`, `commands/`, `skills/slides/` (скилл, скрипты и тесты), `opencode.example.json`

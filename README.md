@@ -141,6 +141,14 @@ Notes:
 - Obsolete files from previous versions in the target directory are not removed automatically; delete them manually if you need a clean install.
 - `/guide-models` started from the uninstalled `guide/` source tree returns `CONFIG_NOT_FOUND`; run it from an installed copy (or pass an explicit config with the CLI).
 
+### Versioning
+
+The repository tracks its version in `guide/VERSION`. On install, `guide-install.sh` copies it to `<opencode-dir>/guide-version` and prints `Installed Guide <version> (<count> file(s) into <target>)`. Running `guide-update.sh` compares the installed and repository versions and prints one of:
+
+- `Guide: installed version unknown → <repo>` — no installed version found;
+- `Guide: <repo> (up to date)` — versions match;
+- `Guide: installed <installed> → <repo>` — versions differ.
+
 ## Repository layout
 
 - `guide/` — public Guide source: `agents/`, `commands/`, `skills/slides/` (skill, scripts and tests), `opencode.example.json`
